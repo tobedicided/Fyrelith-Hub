@@ -1502,7 +1502,9 @@ do (function()
  make("UIListLayout",menu,{Padding=UDim.new(0,7),SortOrder=Enum.SortOrder.LayoutOrder})
  local search=make("TextBox",menu,{Name="SkinBuySearch",Size=UDim2.new(1,0,0,34),BackgroundColor3=Color3.fromRGB(31,35,47),TextColor3=Color3.fromRGB(240,244,252),PlaceholderText="Search ball types…",PlaceholderColor3=Color3.fromRGB(160,169,189),Text="",ClearTextOnFocus=false,Font=Enum.Font.BuilderSans,TextSize=13,BorderSizePixel=0}) round(search,8)
  local bar=make("Frame",menu,{Size=UDim2.new(1,0,0,34),BackgroundTransparency=1})
- local names={} for name in require(RS.Shared.Core.Storage.Game.BallSkinsLibrary) do table.insert(names,name) end table.sort(names)
+ local names={} local service=require(RS.Shared.Services.BallSkinService)
+ for _,entry in service.GetStock(service.GetSeed()) do table.insert(names,entry.BallSkinName) end
+ table.sort(names,function(a,b)local pa,pb=service.GetPrice(a),service.GetPrice(b) if pa==pb then return a<b end return pa<pb end)
  local all=action(bar,"Select all",function()for _,name in names do X.skinBuyTypes[name]=true end S.saveConfig()end) all.Size=UDim2.new(.5,-4,1,0)
  local none=action(bar,"Clear all",function()table.clear(X.skinBuyTypes) S.saveConfig()end) none.Position=UDim2.new(.5,4,0,0) none.Size=UDim2.new(.5,-4,1,0)
  local list=make("ScrollingFrame",menu,{Name="SkinBuyList",Size=UDim2.new(1,0,0,260),BackgroundTransparency=1,BorderSizePixel=0,CanvasSize=UDim2.new(),AutomaticCanvasSize=Enum.AutomaticSize.Y,ScrollBarThickness=3})
@@ -7806,4 +7808,87 @@ do
   end
   u.headerArtworkVersion='transparent-shade-5'
  end
+end
+
+-- Integrated current-shop display and Tournament geometry repair.
+do
+ local ok,err=pcall(function()
+do
+ local RS=game.ReplicatedStorage
+ local G=require(RS.Client.Core.Gui.TournamentGuiClient)
+ local C=require(RS.Client.Core.Classes.SoccerFieldClient)
+ local env=getgenv()
+ if not env.XeenTournamentGeometryFix then
+  local original=G.Open
+  local state={original=original,resolved=0}
+  local function resolve(arg)
+   if type(arg)=="table" and type(arg.GetGeometry)=="function" then return arg end
+   local key=type(arg)=="table" and rawget(arg,"Key")
+   local base=type(arg)=="table" and rawget(arg,"Base")
+   local model=type(arg)=="table" and rawget(arg,"Model")
+   local candidates={}
+   for _,v in getgc(true) do
+    if type(v)=="table" and getmetatable(v)==C and typeof(rawget(v,"Model"))=="Instance" and v.Model:IsDescendantOf(workspace) then
+     if (key and v.Key==key) or (base and v.Base==base) or (model and v.Model==model) then return v end
+     table.insert(candidates,v)
+    end
+   end
+   assert(#candidates==1,"Tournament: cannot identify a unique live soccer field")
+   return candidates[1]
+  end
+  state.resolve=resolve
+  state.wrapper=function(arg,...)local field=resolve(arg) if field~=arg then state.resolved+=1 end return original(field,...) end
+  G.Open=state.wrapper env.XeenTournamentGeometryFix=state
+ end
+end
+end)
+ if not ok then warn("Tournament repair: "..tostring(err)) end
+end
+do
+ local ok,err=pcall(function()
+local S=getgenv().BlueFarm assert(S and S.running,"BlueFarm not running")
+local P=game.Players.LocalPlayer local RS=game.ReplicatedStorage
+local root=P.PlayerGui:FindFirstChild("BlueFarmControls") assert(root,"UI missing")
+local list=root:FindFirstChild("SkinBuyList",true) assert(list,"Skin list missing")
+local BS=require(RS.Shared.Services.BallSkinService)
+if S.inlineShopCleanup then S.inlineShopCleanup() end
+local alive=true local conns={} local busy={} local stock={} local rows={}
+local function money(n)
+ if type(n)~="number" then return tostring(n) end
+ local suffix={"","K","M","B","T","Qa","Qi","Sx","Sp","Oc","No","Dc"}
+ local i=1 while n>=1000 and i<#suffix do n/=1000 i+=1 end
+ return string.format("%.3g",n)..suffix[i]
+end
+local function update(b)
+ if busy[b] or not b.Parent then return end
+ local name=b.Name local entry=stock[name]
+ local ok,value=pcall(function()
+  local n=entry and BS.GetRemainingStock(P,entry)
+  local selected=b.Text:find("✓",1,true)~=nil
+  return (selected and "✓ " or "○ ")..BS.GetDisplayName(name).." ×"..tostring(BS.GetMultiplier(name)).."\nCash "..money(BS.GetPrice(name)).." • "..(n and (n>0 and "Stock "..n or "NO STOCK") or "Not in rotation")
+ end)
+ if ok then busy[b]=true b.Text=value b.TextColor3=Color3.new(1,1,1) b.TextTransparency=0 busy[b]=nil end
+end
+local function bind(b)
+ if not b:IsA("TextButton") or rows[b] then return end
+ rows[b]=true b.TextWrapped=true b.TextScaled=false b.TextSize=12 b.Font=Enum.Font.BuilderSans b.TextTransparency=0 b.TextColor3=Color3.new(1,1,1)
+ table.insert(conns,b:GetPropertyChangedSignal("Text"):Connect(function()update(b)end))
+ update(b)
+end
+local function refresh()
+ local ok,entries=pcall(function()return BS.GetStock(BS.GetSeed())end)
+ if ok then local nextStock={} for _,e in entries do nextStock[e.BallSkinName]=e end stock=nextStock end
+ for b in rows do update(b) end
+end
+refresh()
+for _,b in list:GetChildren() do bind(b) end
+table.insert(conns,list.ChildAdded:Connect(bind))
+S.inlineShopCleanup=function()alive=false for _,c in conns do c:Disconnect() end end
+S.inlineShopVersion=1
+task.spawn(function()while alive and S.running and getgenv().BlueFarm==S do task.wait(3) if alive then refresh() end end end)
+local count=0 for b in rows do count+=1 end
+return {installed=true,buttons=count,sample=list:FindFirstChild("Emperor") and list.Emperor.Text}
+
+end)
+ if not ok then warn("Shop display: "..tostring(err)) end
 end

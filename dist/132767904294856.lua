@@ -10281,9 +10281,12 @@ local function itemAvailable(item)
  if not item.Available then return true end
  local ok,value=pcall(item.Available) return ok and value==true
 end
+local selectedNavGroup={}
+local expandedNav={}
+local navChildren={}
 local function pageItems(key)
  local out={}
- for _,item in ipairs(Hub.Items)do if pageOf(item)==key and itemAvailable(item) then out[#out+1]=item end end
+ for _,item in ipairs(Hub.Items)do if pageOf(item)==key and itemAvailable(item) and(not selectedNavGroup[key]or groupKey(item)==selectedNavGroup[key])then out[#out+1]=item end end
  return out
 end
 
@@ -10375,7 +10378,11 @@ for _,info in ipairs(NAV)do
   local l=label({Parent=b,Text=info.name,TextSize=16,TextColor3=C.sub,Size=UDim2.new(1,-50,1,0),Position=UDim2.fromOffset(44,0),ZIndex=5})
   b.MouseEnter:Connect(function() if current~=key then tw(l,.15,{TextColor3=C.text}) end end)
   b.MouseLeave:Connect(function() if current~=key then tw(l,.15,{TextColor3=C.sub}) end end)
-  b.MouseButton1Click:Connect(function() showPage(key) end)
+  b.MouseButton1Click:Connect(function()
+   selectedNavGroup[key]=nil expandedNav[key]=not expandedNav[key]
+   if Hub.UpdateNestedNav then Hub.UpdateNestedNav()end
+   showPage(key,true)
+  end)
   navItems[key]={btn=b,lbl=l,image=image,info=info}
  end
 end
@@ -10384,6 +10391,23 @@ local function updateNavVisibility()
  local ready=#Hub.Items>0
  local counts={}
  for _,item in ipairs(Hub.Items)do if itemAvailable(item) then local k=pageOf(item) counts[k]=(counts[k] or 0)+1 end end
+ for _,child in ipairs(navChildren)do child:Destroy()end table.clear(navChildren)
+ for _,info in ipairs(NAV)do
+  if info.frame then info.frame.LayoutOrder=table.find(NAV,info)*1000 end
+  if info.key then
+   local parent=navItems[info.key] parent.btn.LayoutOrder=table.find(NAV,info)*1000
+   local groups,seen={},{}
+   if not info.fixed then for _,item in ipairs(Hub.Items)do if pageOf(item)==info.key and itemAvailable(item)then local g=groupKey(item)if not seen[g]then seen[g]=true groups[#groups+1]=g end end end end
+   table.sort(groups)
+   for index,group in ipairs(groups)do
+    local key=info.key
+    local child=new('TextButton',{Name='SubNav_'..key..'_'..index,Parent=nav,Text='',AutoButtonColor=false,BackgroundTransparency=1,Size=UDim2.new(1,0,0,27),LayoutOrder=table.find(NAV,info)*1000+index,Visible=expandedNav[key]==true,ZIndex=4})
+    label({Parent=child,Text=group:gsub('^%d+%s*|%s*',''),TextSize=12,TextColor3=selectedNavGroup[key]==group and C.text or C.sub,Position=UDim2.fromOffset(33,0),Size=UDim2.new(1,-38,1,0),TextTruncate=Enum.TextTruncate.AtEnd,ZIndex=5})
+    child.MouseButton1Click:Connect(function()selectedNavGroup[key]=group showPage(key,true)end)
+    navChildren[#navChildren+1]=child
+   end
+  end
+ end
  local sectionFrame,sectionHas
  local function closeSection() if sectionFrame then sectionFrame.Visible=sectionHas end end
  for _,info in ipairs(NAV)do
@@ -10400,6 +10424,8 @@ local function updateNavVisibility()
  task.defer(placeNavSelection,true)
 end
 
+Hub.UpdateNestedNav=updateNavVisibility
+
 -- ───────────── page building ─────────────
 local ord=0
 local function nextOrd() ord+=1 return ord end
@@ -10415,7 +10441,7 @@ local function card(parent,title,stateKey,glyph)
   local header=new('Frame',{Name='Header',Parent=c,BackgroundTransparency=1,Size=UDim2.new(1,0,0,22),LayoutOrder=0})
   local x=0
   if glyph then icon(header,glyph,C.themeGlow,16,UDim2.fromOffset(8,11)).ZIndex=3 x=24 end
-  label({Parent=header,Text=title,TextSize=16,Position=UDim2.fromOffset(x,0),Size=UDim2.new(1,-x-26,0,22),TextTruncate=Enum.TextTruncate.AtEnd,ZIndex=3})
+  label({Parent=header,Text=tostring(title):gsub('^%d+%s*|%s*',''),TextSize=16,Position=UDim2.fromOffset(x,0),Size=UDim2.new(1,-x-26,0,22),TextTruncate=Enum.TextTruncate.AtEnd,ZIndex=3})
   if stateKey then
    local hit=new('TextButton',{Name='CollapseCard',Parent=header,Text='',AutoButtonColor=false,BackgroundTransparency=1,AnchorPoint=Vector2.new(1,0),Position=UDim2.new(1,0,0,0),Size=UDim2.fromOffset(26,22),ZIndex=8})
    local arrow=icon(hit,'chevron',C.sub,14) arrow.ZIndex=9
@@ -12237,5 +12263,5 @@ end
 ]==========================],'Blue Lock Sora controls'))()
 local ok,result=pcall(attach,Hub)
 if not ok then Hub.BackendError=tostring(result)Hub:SetHealth('warning')error(result)end
-E.BlueFarmSoraVersion='2026-12-13-ui-4.15-settings-layout'
+E.BlueFarmSoraVersion='2026-12-13-ui-4.18-clean-headings'
 end

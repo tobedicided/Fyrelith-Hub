@@ -366,6 +366,7 @@ S.options=X
 X.noRollLimit=false
 X.autoObby=false
 X.autoTournament=false
+X.autoKingOfTheHill=false
 X.tournamentAutoStart=true
 X.tournamentPerfect=true
 X.strikerUpgrade=false
@@ -1821,7 +1822,9 @@ do
 end
 
 do
- toggle(events,"autoTournament","Auto Tournament","Choose forward passes and scoring opportunities. Independent from collection and Obby.")
+ toggle(events,"autoKingOfTheHill","Auto Farm King of the Hill","Auto join and walk onto the hill; server-confirmed points only")
+S.kingOfTheHillInfo=label(events,"King of the Hill: OFF",70) S.kingOfTheHillInfo.Name="KingOfTheHillStatus"
+toggle(events,"autoTournament","Auto Tournament","Choose forward passes and scoring opportunities. Independent from collection and Obby.")
  toggle(events,"tournamentAutoStart","Auto Start Tournament","Equip the best available team and start once per opponent rotation after a win.")
  toggle(events,"tournamentPerfect","Auto Perfect Timing","Press the native timing minigame when the rotating tick enters the Perfect zone.")
  S.tournamentInfo=label(events,"Tournament OFF",150) S.tournamentInfo.Name="TournamentStatus"
@@ -3258,7 +3261,7 @@ S.workerHealth={}
 local function worker(name,period,fn)
  task.spawn(function()
  while alive() do
- if S.enabled or name=="Training" and S.trainingTrip then
+ if not S.kothBusy and (S.enabled or name=="Training" and S.trainingTrip) then
  local health=S.workerHealth[name] or {runs=0,errors=0} S.workerHealth[name]=health
  health.started=os.clock() health.active=true
  local ok,err=pcall(fn)
@@ -3270,6 +3273,122 @@ local function worker(name,period,fn)
  end
  end)
 end
+do (function()
+ local K={status="OFF",points=0,rounds=0,joins=0,lastError="",enabledAt=0,attempted=false}
+ S.kingOfTheHill=K
+ local service=require(RS.Shared.Services.MinigameService)
+ local hill=require(RS.Shared.Services.KingOfTheHillService)
+ local def=require(RS.Shared.Core.Storage.Game.MinigamesLibrary).KingOfTheHill
+ local held=false local wasOn=false local manualUntil=0 local pathPoints local pathIndex=1 local nextPath=0
+ local function release()
+  if held then
+   local char=P.Character local human=char and char:FindFirstChildOfClass("Humanoid")
+   local root=char and char:FindFirstChild("HumanoidRootPart")
+   if human and root then human:MoveTo(root.Position)end
+  end
+  held=false S.kothBusy=false pathPoints=nil
+ end
+ local function acquire()
+  if held then return end
+  if S.stopCollectionTravel then S.stopCollectionTravel()end
+  if S.cancelSharedTravel then S.cancelSharedTravel()end
+  held=true S.kothBusy=true
+ end
+ table.insert(connections,gui.Destroying:Connect(release))
+ table.insert(connections,UIS.InputBegan:Connect(function(input,processed)
+  if not processed and(input.KeyCode==Enum.KeyCode.W or input.KeyCode==Enum.KeyCode.A or input.KeyCode==Enum.KeyCode.S or input.KeyCode==Enum.KeyCode.D or input.KeyCode==Enum.KeyCode.Space)then manualUntil=os.clock()+3 end
+ end))
+ local event=R:FindFirstChild("MinigameEvent")
+ if event and event:IsA("RemoteEvent")then
+  table.insert(connections,event.OnClientEvent:Connect(function(kind,name,a,b)
+   if name~="KingOfTheHill"then return end
+   if kind=="Announce"then K.attempted=false K.deadline=a K.status="Join window open"
+   elseif kind=="LateJoinOffer"then K.deadline=type(a)=="number"and a-(def.LateJoin.Cutoff or 15)or nil
+   elseif kind=="OptedIn"and X.autoKingOfTheHill and S.enabled then
+    K.joins+=1 K.holdUntil=workspace:GetServerTimeNow()+def.WarningTime+def.CountdownTime+def.Duration+15
+    acquire() K.status="Joined queue; other travel paused"
+   elseif kind=="Joined"and X.autoKingOfTheHill and S.enabled then
+    K.points=0 K.rounds+=1 K.holdUntil=workspace:GetServerTimeNow()+def.CountdownTime+def.Duration+15
+    acquire()K.status="In arena; moving to hill"
+   elseif kind=="Ended"then
+    K.result={score=a,tier=b}K.status="Finished: "..tostring(a).." points / "..tostring(b or "No reward")
+    K.holdUntil=nil release()
+   elseif kind=="Disqualified"or kind=="Cancelled"or kind=="NotEnoughPlayers"then
+    K.status=kind K.holdUntil=nil release()
+   end
+  end))
+ end
+ local point=R:FindFirstChild("KingOfTheHillPoint")
+ if point and point:IsA("RemoteEvent")then
+  table.insert(connections,point.OnClientEvent:Connect(function()
+   if P:GetAttribute("Minigame")=="KingOfTheHill"then K.points+=1 end
+  end))
+ end
+ local function step()
+  local active=service.GetActiveMinigame()
+  local playing=service.GetPlayerMinigame(P)=="KingOfTheHill"
+  local now=workspace:GetServerTimeNow()
+  if not X.autoKingOfTheHill or not S.enabled then
+   release()wasOn=false K.status=S.enabled and "OFF"or "Main automation paused"return
+  end
+  if not wasOn then K.attempted=false wasOn=true end
+  if playing then
+   acquire()
+   local char=P.Character local human=char and char:FindFirstChildOfClass("Humanoid")
+   local root=char and char:FindFirstChild("HumanoidRootPart")
+   if not root or not human or human.Health<=0 then K.status="Waiting for arena respawn"return end
+   if os.clock()<manualUntil or UIS:GetFocusedTextBox()then K.status="Manual control; movement paused"return end
+   if root.Anchored or human.Sit or char:FindFirstChild("KnockBodyPosition",true)then K.status="Waiting for native character control"return end
+   if hill.IsOnHill(root.Position)then K.status="On hill | Server points: "..K.points pathPoints=nil return end
+   local center=hill.GetLiveCenter()
+   if not center then K.status="Waiting for arena streaming"return end
+   local height=human.RigType==Enum.HumanoidRigType.R6 and 3 or math.max(2.5,human.HipHeight+root.Size.Y/2)
+   local destination=Vector3.new(center.Position.X,root.Position.Y,center.Position.Z)
+   if os.clock()>=nextPath then
+    nextPath=os.clock()+3
+    local path=game:GetService("PathfindingService"):CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=6})
+    local params=RaycastParams.new()params.FilterDescendantsInstances={char}params.RespectCanCollide=true
+    local ground=workspace:Raycast(center.Position+Vector3.new(0,def.Hill.Above,0),Vector3.new(0,-def.Hill.Above-def.Hill.Below-10,0),params)
+    if ground then destination=ground.Position+Vector3.new(0,height,0)end
+    local ok=pcall(path.ComputeAsync,path,root.Position,destination)
+    if not alive()or not S.enabled or not X.autoKingOfTheHill or service.GetPlayerMinigame(P)~="KingOfTheHill"then return end
+    pathPoints=ok and path.Status==Enum.PathStatus.Success and path:GetWaypoints()or nil pathIndex=1
+   end
+   if pathPoints then
+    while pathPoints[pathIndex]and(root.Position-pathPoints[pathIndex].Position).Magnitude<4 do pathIndex+=1 end
+    local nextPoint=pathPoints[pathIndex]
+    if nextPoint then destination=nextPoint.Position if nextPoint.Action==Enum.PathWaypointAction.Jump then human.Jump=true end end
+   end
+   human:MoveTo(destination)K.status="Walking to hill | Server points: "..K.points
+   return
+  end
+  if K.holdUntil and now<K.holdUntil and active=="KingOfTheHill"then K.status="Waiting for server arena teleport"return end
+  if held then release()end
+  if active~="KingOfTheHill"then
+   K.attempted=false K.deadline=nil
+   local nextTime=service.GetNextScheduledAnnounce("KingOfTheHill",now)
+   K.status="Waiting for King of the Hill"..(nextTime and(" | "..math.max(0,math.ceil(nextTime-now)).."s")or"")
+   return
+  end
+  if #game.Players:GetPlayers()<(def.MinPlayers or 2)then K.status="Waiting for 2+ players"return end
+  if not K.attempted and(not K.deadline or now<K.deadline)and not P:GetAttribute("InTutorial")then
+   local remote=R:FindFirstChild("JoinMinigame")
+   if remote and remote:IsA("RemoteEvent")then
+    K.attempted=true remote:FireServer()K.status="Join requested; awaiting server confirmation"
+   end
+  elseif not K.holdUntil then K.status="Waiting for an eligible join window"end
+ end
+ task.spawn(function()
+  while alive()do
+   local ok,err=pcall(step)
+   if not ok then K.lastError=tostring(err)K.status="ERROR: "..tostring(err)release()end
+   if S.kingOfTheHillInfo and S.kingOfTheHillInfo.Parent then S.kingOfTheHillInfo.Text=K.status..(K.lastError~=""and("\n"..K.lastError)or"")end
+   task.wait(.25)
+  end
+  release()
+ end)
+end)() end
+
 -- Auto Tournament owns only its own switches, native selections and timing input.
 do (function()
  local state={status="OFF",matches=0,wins=0,decisions=0,perfectInputs=0,goodInputs=0,emergencyInputs=0,qteSeen=0,qtePressed=0,score={Your=0,Enemy=0},quarter=0}
@@ -4655,10 +4774,38 @@ end)
 -- Also disable server auto-battle when the master pause is used.
 task.spawn(function() while alive() do if towerManaged and towerActive and (not S.enabled or not X.tower) then pcall(function()R.SetInfinityTowerAutoBattle:FireServer(towerActive,false)end) towerManaged=false end task.wait(0.25) end if towerManaged and towerActive then pcall(function()R.SetInfinityTowerAutoBattle:FireServer(towerActive,false)end) end end)
 local rains={} local markers={}
+-- Optional collection remotes must not interrupt the rest of the farm.
+do
+ local function remote(name,className)
+  local value=R:FindFirstChild(name)
+  return value and value:IsA(className) and value or nil
+ end
+ S.sendCollectionRequest=function(name,payload)
+  local value=remote(name,"RemoteEvent")
+  if not value then
+   if S.collect then S.collect.status="Waiting for collection remote: "..name end
+   return false
+  end
+  local ok,err=pcall(function()value:FireServer(payload)end)
+  if not ok and S.collect then S.collect.status="Collection request failed: "..tostring(err) end
+  return ok
+ end
+ S.bindCollectionEvent=function(name,callback)
+  local bound=setmetatable({},{__mode="k"})
+  local function bind(value)
+   if value.Name~=name or not value:IsA("RemoteEvent") or bound[value] then return end
+   bound[value]=true
+   table.insert(connections,value.OnClientEvent:Connect(callback))
+  end
+  local value=remote(name,"RemoteEvent")
+  if value then bind(value) end
+  table.insert(connections,R.ChildAdded:Connect(bind))
+ end
+end
 S.rainRevision=0
 local function addRain(data) if type(data)=="table" and data.Id then rains[data.Id]=data S.rainRevision+=1 end end
-table.insert(connections,R.ItemRainDrop.OnClientEvent:Connect(addRain))
-table.insert(connections,R.ItemRainRemoved.OnClientEvent:Connect(function(id) rains[id]=nil S.rainRevision+=1 end))
+S.bindCollectionEvent("ItemRainDrop",addRain)
+S.bindCollectionEvent("ItemRainRemoved",function(id) rains[id]=nil S.rainRevision+=1 end)
 local function mark(key,part,pos,text)
  local m=markers[key]
  if not m then
@@ -4694,11 +4841,12 @@ S.recordTravelAttempt=function(c)
  local entries=c.node and S.attemptedTargets or S.attemptedRain
  local key=c.node or c.id
  local previous=entries[key]
- entries[key]={count=(type(previous)=="table" and previous.count or 0)+1,nextAt=os.clock()+(c.kind=="variant" and 0.75 or S.travelValue("travelRetryDelay"))}
+ local attempts=(type(previous)=="table" and previous.count or 0)+1
+ entries[key]={count=attempts,nextAt=os.clock()+(c.kind=="variant" and math.min(2,0.75+math.max(0,attempts-2)*0.25) or S.travelValue("travelRetryDelay"))}
 end
 S.canTravelTarget=function(c)
  local entry=c.node and S.attemptedTargets[c.node] or S.attemptedRain[c.id]
- return not entry or (type(entry)=="table" and (entry.count<(c.kind=="variant" and 8 or math.floor(S.travelValue("travelMaxAttempts")))) and os.clock()>=entry.nextAt and (not c.node or (c.kind=="variant" or c.visual and c.visual.Parent~=nil)))
+ return not entry or (type(entry)=="table" and (c.kind=="variant" or entry.count<math.floor(S.travelValue("travelMaxAttempts"))) and os.clock()>=entry.nextAt and (not c.node or c.node:IsDescendantOf(workspace) and c.node:GetAttribute("Occupied")==true))
 end
 local function manualControl()
  for _,key in {Enum.KeyCode.W,Enum.KeyCode.A,Enum.KeyCode.S,Enum.KeyCode.D,Enum.KeyCode.Space} do
@@ -4773,10 +4921,18 @@ local function requestPickup(key,item,callback)
  if previous and spawn and previous.generation~=spawn.generation then pending[key]=nil previous=nil end
  if previous and (previous.checking or os.clock()-(previous.sentAt or previous.at)<S.travelValue("pickupRetry")) then return end
  if not previous then pending[key]={item=item,before=ownedItem(item),at=os.clock(),generation=spawn and spawn.generation} end
- pending[key].sentAt=os.clock()
- callback() collect.requests+=1
+ local entry=pending[key]
+ entry.sentAt=os.clock()
+ local ok,sent=pcall(callback)
+ if not ok or sent==false then
+  if pending[key]==entry then pending[key]=nil end
+  if not ok then collect.status="Collection request failed: "..tostring(sent) end
+  return false
+ end
+ collect.requests+=1
+ return true
 end
-table.insert(connections,R.ItemRainRemoved.OnClientEvent:Connect(function(id) confirmPickup("rain:"..tostring(id)) end))
+S.bindCollectionEvent("ItemRainRemoved",function(id) confirmPickup("rain:"..tostring(id)) end)
 local function enabledTarget(c)
  if c.kind=="map" then return X.mapCollect and (S.variantCatalog[c.name] and X.collectVariants or X.collectItems)[c.name]~=false end
  if c.kind=="variant" then return (X.events) and X.eventKinds.variant~=false and X.collectVariants[c.name]~=false end
@@ -4852,7 +5008,7 @@ local function exists(c)
  if c.kind=="variant" then
   local current=S.variantSpawns[c.node]
   if not current or current.generation~=c.generation or current.item~=c.name then return false end
- elseif c.visual and not c.visual:IsDescendantOf(workspace) then return false end
+ end
  if c.node then return c.node:IsDescendantOf(workspace) and c.node:GetAttribute("Occupied")==true and (c.node.Position-c.pos).Magnitude<1 end
  return rains[c.id]~=nil
 end
@@ -4900,7 +5056,7 @@ do
   end
   S.performTP=function(frame,keepGoing,reason,ignore)
    local char=P.Character local root=char and char:FindFirstChild("HumanoidRootPart") local human=char and char:FindFirstChildOfClass("Humanoid")
-   local function valid()return alive() and S.enabled and not S.travelSuspended and G.BlueFarm==S and P.Character==char and root and root.Parent and human and human.Health>0 and (not keepGoing or keepGoing())end
+   local function valid()return alive() and S.enabled and not S.kothBusy and not S.travelSuspended and G.BlueFarm==S and P.Character==char and root and root.Parent and human and human.Health>0 and (not keepGoing or keepGoing())end
    local queuedAt=os.clock()
    while S.tpBusy or os.clock()<(S.nextTravelTP or 0) do
     if not valid() or os.clock()-queuedAt>5 then return false end
@@ -4951,6 +5107,50 @@ do
    end
   end)
  end)()
+end
+-- Only the Tower shop uses the direct collection route; other routes keep navmesh.
+S.isTowerCollectionTarget=function(pos)
+ if typeof(pos)~="Vector3" then return false end
+ local map=workspace:FindFirstChild("Map")
+ local shops=map and map:FindFirstChild("Shops")
+ local tower=shops and shops:FindFirstChild("Tower")
+ if not tower then return false end
+ local frame,size
+ if tower:IsA("Model") then frame,size=tower:GetBoundingBox()
+ elseif tower:IsA("BasePart") then frame,size=tower.CFrame,tower.Size
+ else return false end
+ local p=frame:PointToObjectSpace(pos)
+ local half=size*0.5
+ -- Do not extend the game's pickup radius or use unrelated buildings.
+ return math.abs(p.X)<=half.X+4.8 and math.abs(p.Z)<=half.Z+4.8
+  and p.Y>=-half.Y-4.8 and p.Y<=half.Y+4.8
+end
+-- Tower geometry is changed only during this one pickup, then restored exactly.
+S.beginTowerPickup=function(destination,character,human,root,origin)
+ local tower=workspace.Map.Shops:FindFirstChild("Tower")
+ if not tower then return nil end
+ local saved={} local closed=false
+ local height=human.RigType==Enum.HumanoidRigType.R6 and 3 or math.max(2.5,human.HipHeight+root.Size.Y/2)
+ local support=Instance.new("Part")
+ support.Name="BlueFarmTowerPickupSupport" support.Size=Vector3.new(6,0.5,6)
+ support.Anchored=true support.Transparency=1 support.CanCollide=true support.CanTouch=false
+ support.Position=destination-Vector3.new(0,height+0.4,0)
+ support.Parent=workspace
+ for _,part in tower:GetDescendants() do
+  if part:IsA("BasePart") and part.CanCollide then saved[part]=part.CanCollide part.CanCollide=false end
+ end
+ return function()
+  if closed then return end closed=true
+  -- Always leave the collision volume before restoring its shell and floor.
+  if P.Character==character and root.Parent and human.Health>0 then
+   local anchored=root.Anchored root.Anchored=true
+   character:PivotTo(origin*root.CFrame:ToObjectSpace(character:GetPivot()))
+   root.AssemblyLinearVelocity=Vector3.zero root.AssemblyAngularVelocity=Vector3.zero
+   root.Anchored=anchored
+  end
+  for part,value in saved do if part.Parent then part.CanCollide=value end end
+  support:Destroy()
+ end
 end
 local function safeReturn(frame,character,human,root)
  local point=frame and safeStanding(frame.Position,character,human,root)
@@ -5036,7 +5236,7 @@ do
   local releaseCollision=function()end
   local mode=X.collectMode local tripStarted=os.clock()
   local function valid()
-   return not trip.cancelled and not S.nativeMenuRequested and os.clock()-tripStarted<=S.travelValue("travelTimeout")+3 and alive() and S.enabled and G.BlueFarm==S and P.Character==char and root.Parent~=nil and human.Health>0 and not manualControl() and X.collectMode==mode and (not keepGoing or keepGoing())
+   return not trip.cancelled and not S.kothBusy and not S.nativeMenuRequested and os.clock()-tripStarted<=S.travelValue("travelTimeout")+3 and alive() and S.enabled and G.BlueFarm==S and P.Character==char and root.Parent~=nil and human.Health>0 and not manualControl() and X.collectMode==mode and (not keepGoing or keepGoing())
   end
   local ok,result=pcall(function()
    if mode=="TP" then
@@ -5130,6 +5330,10 @@ returnFromTP=function(received)
  collect.lastTPReturn={received=received==true,returned=returned,error=(trip.root.Position-trip.origin.Position).Magnitude}
 end
 local function stopWalking()
+ if activeTravelTween then activeTravelTween:Cancel() activeTravelTween=nil end
+ if S.towerPickupRelease then
+  local release=S.towerPickupRelease S.towerPickupRelease=nil release()
+ end
  collect.variantNode=nil
  if S.collectionNoclipRelease then S.collectionNoclipRelease() S.collectionNoclipRelease=nil end
  if tpTrip and returnFromTP then returnFromTP(false) end
@@ -5259,6 +5463,14 @@ table.insert(connections,UIS.InputBegan:Connect(function(input,processed)
  end
 end))
 table.insert(connections,gui.Destroying:Connect(stopWalking))
+-- The Events worker sleeps during master pause, so cleanup runs independently.
+task.spawn(function()
+ while alive() do
+  if not S.enabled or not X.esp then clearMarkers() end
+  if not S.enabled then candidates={} end
+  task.wait(0.15)
+ end
+end)
 worker("Events",0.15,function()
  for _,m in markers do m.seen=false end
  local root=P.Character and P.Character:FindFirstChild("HumanoidRootPart")
@@ -5275,7 +5487,11 @@ worker("Events",0.15,function()
  S.rainSnapshotBusy=true
  task.spawn(function()
   local revision=S.rainRevision
-  local ok,snapshot=pcall(function()return R.GetItemRainDrops:InvokeServer()end)
+  local snapshotRemote=R:FindFirstChild("GetItemRainDrops")
+  local ok,snapshot=false,nil
+  if snapshotRemote and snapshotRemote:IsA("RemoteFunction") then
+   ok,snapshot=pcall(function()return snapshotRemote:InvokeServer()end)
+  end
   if alive() and ok and type(snapshot)=="table" and S.rainRevision==revision then
    local seen={} for _,r in snapshot do addRain(r) if type(r)=="table" and r.Id then seen[r.Id]=true end end
    for id in rains do if not seen[id] then rains[id]=nil end end
@@ -5293,7 +5509,7 @@ worker("Events",0.15,function()
    if c.kind=="variant" then
     local spawn=S.variantSpawns[c.node] if not spawn then return end
     c.generation=spawn.generation c.expiresAt=spawn.expiresAt
-   elseif not c.visual or not c.visual.Parent then return end
+   end
   end
  if enabledTarget(c) then table.insert(targets,c) end
  end
@@ -5306,8 +5522,7 @@ worker("Events",0.15,function()
  if X.esp then mark(node,node,node.Position,def.ItemName..string.format(" • %.0fm",distance)) end
  target({key=node,node=node,pos=node.Position,kind="map",name=def.ItemName})
  if enabledTarget({kind="map",name=def.ItemName}) and not (tpTrip and tpTrip.key==node) and distance<=S.travelValue("travelRange") and ready(node,S.travelValue("pickupRetry")) then
- local remote=R:FindFirstChild("CollectCollectableObject")
- if remote then requestPickup(node,def.ItemName,function()remote:FireServer(node)end) end
+ requestPickup(node,def.ItemName,function()return S.sendCollectionRequest("CollectCollectableObject",node)end)
  end
  end
  end
@@ -5316,10 +5531,12 @@ worker("Events",0.15,function()
  if node:IsA("BasePart") and node:GetAttribute("Occupied")==true then
  tokens+=1 watchNode(node)
  local item=node:GetAttribute("Variant")
+ local spawn=S.variantSpawns[node]
+ if item and (not spawn or spawn.item~=item) then resetSpawn(node) end
  local distance=(root.Position-node.Position).Magnitude
  if X.esp then mark(node,node,node.Position,tostring(item or "Token")..string.format(" • %.0fm",distance)) end
  target({key=node,node=node,pos=node.Position,kind="variant",name=tostring(item or "Variant Token")})
- if item and enabledTarget({kind="variant",name=item}) and not (tpTrip and tpTrip.key==node) and distance<=S.travelValue("travelRange") and ready(node,S.travelValue("pickupRetry")) then requestPickup(node,item,function()R.CollectVariantTokenSpawn:FireServer(node)end) end
+ if item and enabledTarget({kind="variant",name=item}) and not (tpTrip and tpTrip.key==node) and distance<=S.travelValue("travelRange") and ready(node,S.travelValue("pickupRetry")) then requestPickup(node,item,function()return S.sendCollectionRequest("CollectVariantTokenSpawn",node)end) end
  end
  end
  for id,r in rains do
@@ -5331,7 +5548,7 @@ worker("Events",0.15,function()
  local key="rain:"..tostring(id)
  if X.esp then mark(key,nil,pos,def.ItemName..string.format(" • %.0fm",distance)) end
  target({key=key,id=id,pos=pos,kind="rain",name=def.ItemName})
- if enabledTarget({kind="rain",name=def.ItemName}) and not (tpTrip and tpTrip.key==key) and distance<=S.travelValue("travelRange") and ready(key,S.travelValue("pickupRetry")) then requestPickup(key,def.ItemName,function()R.CollectItemRainItem:FireServer(id)end) end
+ if enabledTarget({kind="rain",name=def.ItemName}) and not (tpTrip and tpTrip.key==key) and distance<=S.travelValue("travelRange") and ready(key,S.travelValue("pickupRetry")) then requestPickup(key,def.ItemName,function()return S.sendCollectionRequest("CollectItemRainItem",id)end) end
  end
  end
  end
@@ -5357,7 +5574,7 @@ task.spawn(function()
  local ok,err=pcall(function()
  if S.travelSuspended then collect.status="Travel paused • Check Travel diagnostics" stopWalking() return end
  if S.tpReturnActive then return end
- if not S.enabled or S.christmasBusy or (S.Christmas and #S.Christmas.queue>0) or S.nativeMenuRequested or not (X.mapCollect or X.events) or S.selectingTraining or S.trainingTravel or S.tpReturnActive or S.sharedTravelActive or S.obbyTravel or S.shopOpen then stopWalking() return end
+ if not S.enabled or S.kothBusy or S.christmasBusy or (S.Christmas and #S.Christmas.queue>0) or S.nativeMenuRequested or not (X.mapCollect or X.events) or S.selectingTraining or S.trainingTravel or S.tpReturnActive or S.sharedTravelActive or S.obbyTravel or S.shopOpen then stopWalking() return end
  if manualControl() then collect.status="พักเดิน: กำลังควบคุมตัวละคร" stopWalking() return end
  local character=P.Character local root=character and character:FindFirstChild("HumanoidRootPart")
  local human=character and character:FindFirstChildOfClass("Humanoid")
@@ -5382,7 +5599,7 @@ task.spawn(function()
  collect.walking=true collect.target=target.name collect.variantNode=target.kind=="variant" and target.node or nil collect.mode=mode walkingHumanoid=human
  collect.status="กำลังเก็บด้วย "..mode.." • "..target.name
  local function continuing()
- return alive() and S.enabled and X.collectMode==mode and not S.selectingTraining and not S.trainingTravel and not S.obbyTravel and not S.shopOpen and not S.nativeMenuRequested and (target.kind=="variant" or not S.variantTokenHasPriority()) and enabledTarget(target) and exists(target) and not manualControl() and P.Character==character and root.Parent~=nil and human.Health>0
+ return alive() and S.enabled and not S.kothBusy and X.collectMode==mode and not S.selectingTraining and not S.trainingTravel and not S.obbyTravel and not S.shopOpen and not S.nativeMenuRequested and (target.kind=="variant" or not S.variantTokenHasPriority()) and enabledTarget(target) and exists(target) and not manualControl() and P.Character==character and root.Parent~=nil and human.Health>0
  end
  local params=RaycastParams.new() params.FilterType=Enum.RaycastFilterType.Exclude
  local excluded={character} if target.node then table.insert(excluded,target.node) end
@@ -5394,6 +5611,15 @@ task.spawn(function()
  local approach=target.pos
  local destinationPoint
  local offsets=target.kind=="variant" and {Vector3.zero,Vector3.new(1.5,0,0),Vector3.new(-1.5,0,0),Vector3.new(0,0,1.5),Vector3.new(0,0,-1.5)} or {Vector3.new(3,0,0),Vector3.new(-3,0,0),Vector3.new(0,0,3),Vector3.new(0,0,-3),Vector3.zero}
+ if target.kind=="variant" then
+  -- Some nodes have obstructed centres; sample the full allowed pickup area.
+  for _,radius in {3,4.4} do
+   for step=0,15 do
+    local angle=step*math.pi/8
+    table.insert(offsets,Vector3.new(math.cos(angle)*radius,0,math.sin(angle)*radius))
+   end
+  end
+ end
  local attempted=target.node and S.attemptedTargets[target.node] or S.attemptedRain[target.id]
  local shift=type(attempted)=="table" and attempted.count or 0
  for index=1,#offsets do
@@ -5405,6 +5631,12 @@ task.spawn(function()
  routeBlocked[target.key]=os.clock()+(target.kind=="variant" and 1.5 or S.travelValue("travelUnsafeRetry")) collect.status="Unsafe item location; skipped" stopWalking() return
  end
  approach=destinationPoint
+ if mode=="TP" and os.clock()<(S.nextTravelTP or 0) then stopWalking() return end
+ local towerTrip=S.isTowerCollectionTarget(target.pos)
+ if towerTrip then
+  S.towerPickupRelease=S.beginTowerPickup(approach,character,human,root,lastSafe.frame)
+  if not S.towerPickupRelease then stopWalking() return end
+ end
  if mode=="TP" then
  if not continuing() then stopWalking() return end
  if os.clock()<(S.nextTravelTP or 0) then stopWalking() return end
@@ -5438,9 +5670,9 @@ task.spawn(function()
  requestAt=os.clock()+S.travelValue("pickupRetry")
  collect.lastPickup={kind=target.kind,distance=(root.Position-target.pos).Magnitude,item=target.name}
  requestPickup(target.key,target.name,function()
- if target.kind=="map" then R.CollectCollectableObject:FireServer(target.node)
- elseif target.kind=="variant" then R.CollectVariantTokenSpawn:FireServer(target.node)
- else R.CollectItemRainItem:FireServer(target.id) end
+ if target.kind=="map" then return S.sendCollectionRequest("CollectCollectableObject",target.node)
+ elseif target.kind=="variant" then return S.sendCollectionRequest("CollectVariantTokenSpawn",target.node)
+ else return S.sendCollectionRequest("CollectItemRainItem",target.id) end
  end)
  end
  if tpTrip==trip and ownedItem(trip.item)>trip.before then returnFromTP(true) end
@@ -5449,16 +5681,22 @@ task.spawn(function()
  if tpTrip==trip then returnFromTP(false) end
  stopWalking() return
  end
- local path=pathfinding:CreatePath({AgentRadius=1.5,AgentHeight=5,AgentCanJump=true,WaypointSpacing=12})
  local tweenItemBefore=ownedItem(target.name)
+ local waypoints
+ if target.kind=="variant" or S.isTowerCollectionTarget(target.pos) then
+ -- Destination already passed safeStanding and the pickup-distance check.
+ -- The existing anchored Tween and scoped noclip cross obstructed token routes.
+ waypoints={{Position=approach}}
+ else
+ local path=pathfinding:CreatePath({AgentRadius=1.5,AgentHeight=5,AgentCanJump=true,WaypointSpacing=12})
  path:ComputeAsync(root.Position,approach)
  if not continuing() then stopWalking() return end
- local waypoints
  if path.Status==Enum.PathStatus.Success then
  waypoints=path:GetWaypoints()
  elseif not workspace:Raycast(root.Position,Vector3.new(approach.X,root.Position.Y,approach.Z)-root.Position,params) then
  waypoints={{Position=approach}}
  else routeBlocked[target.key]=os.clock()+(target.kind=="variant" and 1.5 or S.travelValue("travelUnsafeRetry")) collect.status="หาเส้นทางไม่ได้ • ข้ามชั่วคราว" stopWalking() return end
+ end
  travelOrigin=lastSafe.frame
  S.recordTravelAttempt(target)
  anchoredRoot=root previousAnchored=root.Anchored root.Anchored=true
@@ -5504,9 +5742,9 @@ task.spawn(function()
     requestAt=os.clock()+S.travelValue("pickupRetry")
     collect.lastPickup={kind=target.kind,distance=(root.Position-target.pos).Magnitude,item=target.name,mode="Tween"}
     requestPickup(target.key,target.name,function()
-     if target.kind=="map" then R.CollectCollectableObject:FireServer(target.node)
-     elseif target.kind=="variant" then R.CollectVariantTokenSpawn:FireServer(target.node)
-     else R.CollectItemRainItem:FireServer(target.id) end
+     if target.kind=="map" then return S.sendCollectionRequest("CollectCollectableObject",target.node)
+     elseif target.kind=="variant" then return S.sendCollectionRequest("CollectVariantTokenSpawn",target.node)
+     else return S.sendCollectionRequest("CollectItemRainItem",target.id) end
     end)
    end
   until os.clock()>=finish
@@ -5514,7 +5752,7 @@ task.spawn(function()
  end
  if ownedItem(target.name)>tweenItemBefore then S.confirmCollectionReceipt(target.key) end
  stopWalking()
- if X.collectReturnTween and tweenOrigin and P.Character==character and root.Parent and human.Health>0 and S.travelTo then
+ if not towerTrip and X.collectReturnTween and tweenOrigin and P.Character==character and root.Parent and human.Health>0 and S.travelTo then
   S.travelTo(tweenOrigin,function()return alive() and S.enabled and not manualControl() and P.Character==character end)
  end
  end)
@@ -8384,7 +8622,7 @@ return function(S)
  local priorOwner=E.BlueFarmChristmasShopOwner
  if priorOwner and priorOwner~=previous and priorOwner.Stop then priorOwner:Stop()end
  if previous and previous.Stop then previous:Stop()end
- local C={alive=true,config={enabled=false,unlock=true,quests=true,candy=true,elves=true,animals=true,fisherman=true,yeti=true,shop=false,budget=0,reserve=0,purchaseLimit=1,shopTargets={}},
+ local C={alive=true,config={enabled=false,unlock=true,quests=true,candy=true,elves=true,animals=true,fisherman=true,yeti=true,presents=false,shop=false,budget=0,reserve=0,purchaseLimit=1,shopTargets={}},
   status='Ready',lastError='',counts={quests=0,elves=0,animals=0,candy=0,fish=0,yeti=0,purchases=0},spent=0,queue={},nextAt={},log={},connections={}}
  if previous then C.counts=table.clone(previous.counts)C.log=table.clone(previous.log)C.spent=previous.spent end
  C.metrics={actions=0,idleCycles=0,blockedForeign=0,waits=0,byTask={},interruptionsByTask={},resumesByTask={}}
@@ -8428,7 +8666,7 @@ return function(S)
    C.spent=math.max(0,tonumber(v.spent)or 0)C.counts.purchases=math.max(0,tonumber(v.purchases)or 0)
   end
  end
- local function valid()return not C.preemptRequested and C.alive and S.running and E.BlueFarm==S and S.enabled and(C.manual or(C.config.enabled and not C.pauseForMenu and not C.nativeHold))end
+ local function valid()return not S.kothBusy and not C.preemptRequested and C.alive and S.running and E.BlueFarm==S and S.enabled and(C.manual or(C.config.enabled and not C.pauseForMenu and not C.nativeHold))end
  local function root()return P.Character and P.Character:FindFirstChild('HumanoidRootPart')end
  local function world()return workspace:FindFirstChild('Christmas_2026')end
  local function position(n)if not n or not n.Parent then return end if n:IsA('BasePart')then return n.Position elseif n:IsA('Model')then return n:GetPivot().Position end end
@@ -8886,6 +9124,56 @@ return function(S)
   else C.status='Yeti attempt finished; waiting for reward / cooldown'C.nextAt.yeti=os.clock()+15 end
   return true
  end
+ -- Present ownership is confirmed only by replicated Christmas player data.
+ local function needsPresent(id)
+  return C.config.presents and (data().Presents or {})[id]~=true
+ end
+ local presentCache={nextScan=0}
+ local function findMapPresent()
+  if not needsPresent('MapPresent')then return nil end
+  local w=world()if not w then return nil end
+  if os.clock()<presentCache.nextScan then
+   local n=presentCache.node local prompt=presentCache.prompt
+   if n and n:IsDescendantOf(w)and prompt and prompt.Parent and prompt.Enabled then return n,prompt end
+   return nil
+  end
+  presentCache.nextScan=os.clock()+2 presentCache.node=nil presentCache.prompt=nil
+  local r=root()local nearest
+  for _,n in ipairs(w:GetDescendants())do
+   -- Display presents and scenery are never collectible targets.
+   if n.Name=='MapPresent'and(n:IsA('Model')or n:IsA('BasePart'))and not CS:HasTag(n,'ChristmasPresent')then
+    local prompt=n:FindFirstChildWhichIsA('ProximityPrompt',true)
+    local pos=position(n)
+    if prompt and prompt.Enabled and pos and r then
+     local distance=(r.Position-pos).Magnitude
+     if not nearest or distance<nearest then
+      nearest=distance presentCache.node=n presentCache.prompt=prompt
+     end
+    end
+   end
+  end
+  return presentCache.node,presentCache.prompt
+ end
+ local function collectMapPresent()
+  local n,prompt=findMapPresent()
+  if not n or not prompt then return false end
+  if type(fireproximityprompt)~='function'then C.status='Map Present: executor cannot activate native prompt' return false end
+  C.status='Travelling to village Map Present'
+  local target=prompt.Parent
+  local range=math.min(6,math.max(1,prompt.MaxActivationDistance-1))
+  if not move(target,range)or not valid()or not prompt.Parent or not prompt.Enabled then return false end
+  local r=root()local pos=position(target)
+  if not r or not pos or(r.Position-pos).Magnitude>prompt.MaxActivationDistance then return false end
+  elevate()
+  fireproximityprompt(prompt)
+  presentCache.nextScan=os.clock()+5
+  if waitFor(function()return(data().Presents or{}).MapPresent==true end,5)then
+   C.actionConfirmed=true C.counts.presents=(C.counts.presents or 0)+1
+   record('confirmed','Map Present ownership confirmed')return true
+  end
+  C.status='Map Present not yet confirmed; waiting before retry'
+  return false
+ end
  local function pendingQuests()
   for _,id in ipairs({'RepairClock','RetrieveChristmasItems','RepairChristmasTree','HollyHammer'})do
    if not Quest.IsQuestCompleted(P,id)then return true end
@@ -8917,13 +9205,20 @@ return function(S)
  end
  function C:WaitingSummary()
   local list={}
-  if self.config.fisherman and Fisher.IsFishing(P)then
-   local _,nextTime=Fisher.GetFishCrateState(P)
-   list[#list+1]='Fish Crate '..math.max(0,math.ceil((nextTime or 0)+Constants.Fisherman.CrateInterval-workspace:GetServerTimeNow()))..'s'
+  if self.config.fisherman or needsPresent('FishermanPresent')then
+   if Fisher.IsFishing(P)then
+    local _,nextTime=Fisher.GetFishCrateState(P)
+    list[#list+1]='Fish Crate '..math.max(0,math.ceil((nextTime or 0)+Constants.Fisherman.CrateInterval-workspace:GetServerTimeNow()))..'s'
+   elseif Fisher.HasFishingRod(P)then list[#list+1]='return Fishing Rod to Fisherman'
+   else list[#list+1]='Fishing Rod required (shop purchase is not automatic)'end
   end
-  if self.config.yeti then list[#list+1]='Yeti '..math.ceil(Yeti.GetCooldownTimeLeft(P))..'s'end
-  if self.config.elves then list[#list+1]='sleeping elves'end
-  if self.config.animals then list[#list+1]='forest animals'end
+  if self.config.yeti or needsPresent('YetiPresent')then list[#list+1]='Yeti '..math.ceil(Yeti.GetCooldownTimeLeft(P))..'s'end
+  if self.config.elves or needsPresent('ElfPresent')then list[#list+1]='sleeping elves'end
+  if self.config.animals or needsPresent('ReindeerPresent')then list[#list+1]='forest animals'end
+  if self.config.presents then
+   if needsPresent('MapPresent')then list[#list+1]='village Map Present spawn / native prompt'end
+   list[#list+1]='present rewards are random; ownership must be confirmed by the server'
+  end
   return #list>0 and('Waiting: '..table.concat(list,' | '))or 'No Christmas task enabled'
  end
  function C:Step()
@@ -8984,10 +9279,11 @@ return function(S)
    if worked or not ran then return end
   end
   local tasks={
-   {name='Fisherman',enabled=self.config.fisherman,ready=function()return os.clock()>(self.nextAt.fish or 0)and(self.fishPending~=nil or Fisher.CanReturnFishingRod(P)or(Fisher.IsFishing(P)and Fisher.GetFishCrateAmount(P)>0))end,run=fishing},
-   {name='Elves',enabled=self.config.elves,ready=elfReady,run=wakeElf},
-   {name='Forest animals',enabled=self.config.animals,ready=animalReady,run=petAnimal},
-   {name='Yeti',enabled=self.config.yeti,ready=function()return os.clock()>(self.nextAt.yeti or 0)and not Yeti.IsOnCooldown(P)end,run=yetiRoute},
+   {name='Village Map Present',enabled=self.config.presents,ready=function()return type(fireproximityprompt)=='function'and findMapPresent()~=nil end,run=collectMapPresent},
+   {name='Fisherman',enabled=self.config.fisherman or needsPresent('FishermanPresent'),ready=function()return os.clock()>(self.nextAt.fish or 0)and(self.fishPending~=nil or Fisher.CanReturnFishingRod(P)or(Fisher.IsFishing(P)and Fisher.GetFishCrateAmount(P)>0))end,run=fishing},
+   {name='Elves',enabled=self.config.elves or needsPresent('ElfPresent'),ready=elfReady,run=wakeElf},
+   {name='Forest animals',enabled=self.config.animals or needsPresent('ReindeerPresent'),ready=animalReady,run=petAnimal},
+   {name='Yeti',enabled=self.config.yeti or needsPresent('YetiPresent'),ready=function()return os.clock()>(self.nextAt.yeti or 0)and not Yeti.IsOnCooldown(P)end,run=yetiRoute},
    {name='Christmas shop',enabled=self.config.shop,ready=shopReady,run=shopStep},
   }
   local resumeInfo local oldest
@@ -9130,10 +9426,20 @@ return function(S)
   status('05 | Fisherman','Fisherman status',function()local n,nextTime=Fisher.GetFishCrateState(P)return 'Rod: '..(Fisher.HasFishingRod(P)and 'Owned'or 'Buy Fishing Rod in Christmas shop')..'\nFishing: '..tostring(Fisher.IsFishing(P))..' | Crates: '..n..' | Opened: '..C.counts.fish..'\nNext crate: '..(Fisher.IsFishing(P)and math.max(0,math.ceil((nextTime or 0)+Constants.Fisherman.CrateInterval-workspace:GetServerTimeNow()))..'s'or 'Not started')end)
   toggle('06 | Yeti','Auto Yeti quiet route','yeti')
   status('06 | Yeti','Yeti status',function()return 'Cooldown: '..math.ceil(Yeti.GetCooldownTimeLeft(P))..'s | Wins confirmed: '..C.counts.yeti end)
+  toggle('07 | Presents & diagnostics','Auto collect Christmas Presents','presents')
+  status('07 | Presents & diagnostics','Present collection status',function()
+   local owned=data().Presents or{}local count=0 local total=0
+   for id in pairs(Presents)do total+=1 if owned[id]==true then count+=1 end end
+   local remaining=math.max(0,math.ceil((Constants.Christmas.Timestamp or 0)-workspace:GetServerTimeNow()))
+   return 'Owned: '..count..' / '..total..' | Confirmed village pickups: '..(C.counts.presents or 0)
+    ..'\n'..(remaining>0 and('Opens in '..remaining..'s; waiting for Christmas Day')or'Christmas date reached; use the game opening interface when available')
+    ..'\nMap Present: '..(owned.MapPresent and'Owned'or findMapPresent()and'Native collectible prompt detected'or'Waiting for a village collectible prompt')
+    ..'\nFisherman requires a Fishing Rod. Shop purchases follow the existing shop selection and budget.'
+  end)
   status('07 | Presents & diagnostics','Christmas Presents',function()return C:PresentSummary()end)
   status('07 | Presents & diagnostics','Christmas last error',function()return C.lastError~=''and C.lastError or 'None'end)
  end
- local interruptible={Fisherman=true,Elves=true,['Forest animals']=true,Yeti=true,['Christmas quests']=true,['Christmas shop']=true}
+ local interruptible={['Village Map Present']=true,Fisherman=true,Elves=true,['Forest animals']=true,Yeti=true,['Christmas quests']=true,['Christmas shop']=true}
  task.spawn(function()
   while C.alive and S.running and E.BlueFarm==S do
    if C.config.enabled and C.config.candy and S.enabled and not C.manual and not C.nativeHold and not C.preemptRequested and interruptible[C.operation]and C:HasPendingCandy()then
@@ -9146,11 +9452,11 @@ return function(S)
    task.wait(.15)
   end
  end)
- C.actions={repair=repair,enterMap=enterMap,questStep=questStep,collectCandy=collectCandy,wakeElf=wakeElf,petAnimal=petAnimal,shopStep=shopStep,fishing=fishing,yetiRoute=yetiRoute}
+ C.actions={repair=repair,enterMap=enterMap,questStep=questStep,collectCandy=collectCandy,wakeElf=wakeElf,petAnimal=petAnimal,shopStep=shopStep,fishing=fishing,yetiRoute=yetiRoute,collectMapPresent=collectMapPresent}
  task.spawn(function()while C.alive and S.running and E.BlueFarm==S do
   for key in pairs(C.nextAt)do if typeof(key)=='Instance'and not key.Parent then C.nextAt[key]=nil end end
   C.heartbeat=os.clock()
-  if S.enabled and(C.config.enabled or #C.queue>0)then
+  if S.enabled and not S.kothBusy and(C.config.enabled or #C.queue>0)then
    elevate()C.manual=#C.queue>0 local ok,err=xpcall(function()C:Step()end,debug.traceback)C.manual=false
    if not ok then C.lastError=tostring(err)C.status='Christmas worker error'record('error',C.lastError)end
   end
@@ -11978,7 +12284,7 @@ return function(Hub)
  local statusNames={Overview={'Stats','FeatureStatus','AntiAFKStatus'},Market={'SkinSaleStatus','BallSkinStock'},Training={'StationStatus','QueueFeedback'},
   Events={'TournamentStatus','AdventCalendarStatus','RewardCoverageStatus','EventCapabilities','MissionStatus'},Travel={'TravelAuditStatus'},Setting={'CurrentLanguage','ConfigStatus'}}
  local friendly={Stats='Base & team',FeatureStatus='Live activity',AntiAFKStatus='Anti AFK',SkinSaleStatus='Ball Skin sales',BallSkinStock='Ball Skin stock',
-  StationStatus='Training status',QueueFeedback='Training queue',TournamentStatus='Tournament status',AdventCalendarStatus='Advent rewards',RewardCoverageStatus='Reward coverage',
+  StationStatus='Training status',QueueFeedback='Training queue',KingOfTheHillStatus='King of the Hill status',TournamentStatus='Tournament status',AdventCalendarStatus='Advent rewards',RewardCoverageStatus='Reward coverage',
   EventCapabilities='Available events',MissionStatus='Mission status',TravelAuditStatus='Travel diagnostics',CurrentLanguage='Language',ConfigStatus='Configuration status'}
  for category,names in pairs(statusNames)do
   local page=u.pages[category]
@@ -12025,6 +12331,7 @@ return function(Hub)
    {'03 | Tower farming',{'tower'}},
   },
   Events={
+   {'00 | King of the Hill',{'autoKingOfTheHill','King of the Hill status'}},
    {'01 | Tournament farming',{'autoTournament','tournamentAutoStart','tournamentPerfect','Tournament status'}},
    {'02 | Map & event collection',{'Event sources','Map / Item Rain rewards','Variant Tokens','mapCollect','events','esp','Available events'}},
    {'03 | Mission farming',{'missionDaily','missionWeekly','missionEvent','autoMissions','Mission status'}},
@@ -12105,6 +12412,7 @@ return function(Hub)
   ['01 | Christmas control']='01 | ควบคุม Christmas',['02 | Sleigh & quest unlocks']='02 | ซ่อม Sleigh และปลดล็อกเควสต์',
   ['03 | Candy Cane farming']='03 | ฟาร์ม Candy Cane',['Open Christmas shop']='เปิดร้าน Christmas',['04 | Christmas shop']='04 | ร้าน Christmas',
   ['05 | Fisherman']='05 | Fisherman',['06 | Yeti']='06 | Yeti',['07 | Presents & diagnostics']='07 | ของขวัญและการตรวจสถานะ',
+  ['Auto collect Christmas Presents']='เก็บของขวัญคริสต์มาสอัตโนมัติ',['Present collection status']='สถานะเก็บของขวัญ',
   ['Auto repair Sleigh']='ซ่อม Sleigh อัตโนมัติ',['Auto Christmas quests']='ทำเควสต์ Christmas อัตโนมัติ',['Christmas quest progress']='ความคืบหน้าเควสต์ Christmas',
   ['Auto collect Candy Canes']='เก็บ Candy Cane อัตโนมัติ',['Auto wake sleeping elves']='ปลุก Elf อัตโนมัติ',['Auto pet forest animals']='ลูบสัตว์อัตโนมัติ',['Candy Cane results']='ผลฟาร์ม Candy Cane',
   ['Auto Christmas shop']='ซื้อร้าน Christmas อัตโนมัติ',['Christmas shop selection']='เลือกของร้าน Christmas',['Shop budget (Candy Canes)']='งบร้านค้า (Candy Cane)',

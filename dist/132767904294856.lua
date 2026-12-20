@@ -409,7 +409,7 @@ X.events=false
 X.collectMode="Tween"
 X.collectTweenSpeed=600
 X.fastTweenConfigured=false
-X.collectTPDelay=0.5
+ X.collectTPDelay=0.2
 X.autoEquip=false
 X.fullMarketBalance=false
 X.towerBest=false
@@ -8622,8 +8622,8 @@ return function(S)
  local priorOwner=E.BlueFarmChristmasShopOwner
  if priorOwner and priorOwner~=previous and priorOwner.Stop then priorOwner:Stop()end
  if previous and previous.Stop then previous:Stop()end
- local C={alive=true,config={enabled=false,unlock=true,quests=true,candy=true,elves=true,animals=true,fisherman=true,yeti=true,presents=false,shop=false,budget=0,reserve=0,purchaseLimit=1,shopTargets={}},
-  status='Ready',lastError='',counts={quests=0,elves=0,animals=0,candy=0,fish=0,yeti=0,purchases=0},spent=0,queue={},nextAt={},log={},connections={}}
+ local C={alive=true,config={enabled=false,unlock=true,quests=true,candy=true,elves=true,animals=true,fisherman=true,yeti=true,presents=false,shop=false,workshop=false,flyingPresent=false,peppermint=false,budget=0,reserve=0,purchaseLimit=1,shopTargets={}},
+  status='Ready',lastError='',counts={quests=0,elves=0,animals=0,candy=0,fish=0,yeti=0,purchases=0,workshop=0,flyingPresent=0,peppermint=0},spent=0,queue={},nextAt={},log={},connections={}}
  if previous then C.counts=table.clone(previous.counts)C.log=table.clone(previous.log)C.spent=previous.spent end
  C.metrics={actions=0,idleCycles=0,blockedForeign=0,waits=0,byTask={},interruptionsByTask={},resumesByTask={}}
  C.resumePending=previous and table.clone(previous.resumePending or {})or{}
@@ -8631,9 +8631,12 @@ return function(S)
  local function elevate()if type(setthreadidentity)=='function'then setthreadidentity(8)end end
  local D=require(RS.Client.Data.ClientDataManager)local service=RS.Shared.Services
  local Quest=require(service.ChristmasService)local QuestClient=require(RS.Client.Core.ChristmasQuestClient)
+ local Bulb=require(service.BrokenBulbService)
  local Native=require(RS.Client.Core.ChristmasClient)local Elf=require(service.ElfWorkshopService)
  local Fisher=require(service.FishermanService)local Yeti=require(service.YetiService)local Currency=require(service.CurrencyService)
  local Shop=require(service.ChristmasShopService)local Inventory=require(service.InventoryService)
+  local Workshop=require(service.SantasWorkshopService)local Flying=require(service.FlyingPresentService)local Peppermint=require(service.PeppermintService)
+  local FlyingClient=require(RS.Client.Core.FlyingPresentClient)local PeppermintClient=require(RS.Client.Core.PeppermintClient)
  local Library=RS.Shared.Core.Storage.Game local Quests=require(Library.ChristmasQuestsLibrary)
  local ShopItems=require(Library.ChristmasShopLibrary)local Presents=require(Library.PresentsLibrary)
  local Constants=require(RS.Shared.Constants)local R=RS.Remotes
@@ -8679,7 +8682,8 @@ return function(S)
  local function move(n,range)
   if not valid()then return false end
   local pos=typeof(n)=='Vector3'and n or position(n)local r=root()range=range or 8
-  if not pos or not r then return false end
+   if not pos or not r then return false end
+   C.lastMoveTarget={name=typeof(n)=='Instance'and n:GetFullName()or 'position',position=pos,range=range,at=os.clock()}
   if(r.Position-pos).Magnitude<=range then return true end
   if workspace.StreamingEnabled then
    local loaded=false task.spawn(function()pcall(P.RequestStreamAroundAsync,P,pos,1)loaded=true end)
@@ -8710,25 +8714,32 @@ return function(S)
    if not S.checkCollectionGround(r.Position)then C.status='Safe walking recovery not yet confirmed'return false end
    C.metrics.groundRecoveries=(C.metrics.groundRecoveries or 0)+1 record('confirmed','Walked off uneven ground before shared travel')
   end
-  local radius=range<=7 and 3.5 or 7 local destination
+   local destination
   C.unsafeLandings=C.unsafeLandings or{}
   for i=#C.unsafeLandings,1,-1 do if os.clock()>C.unsafeLandings[i].untilAt then table.remove(C.unsafeLandings,i)end end
-  for _,offset in ipairs({Vector3.new(radius,0,0),Vector3.new(-radius,0,0),Vector3.new(0,0,radius),Vector3.new(0,0,-radius),Vector3.zero})do
-   local hit=workspace:Raycast(pos+offset+Vector3.new(0,3,0),Vector3.new(0,-100,0),params)
-   if hit and hit.Normal.Y>=.7 then
-    local safe=S.checkCollectionGround(hit.Position+Vector3.new(0,height+.15,0))
-    if safe then
-     local rejected=false for _,bad in ipairs(C.unsafeLandings)do if os.clock()<bad.untilAt and(safe-bad.pos).Magnitude<5 then rejected=true break end end
-     if not rejected then destination=safe break end
+   local radii={0,3.5,7,11,15,20}
+   for _,radius in ipairs(radii)do
+    if radius<=math.max(4,range-2)then
+     for angle=0,(radius==0 and 0 or 7)do
+      local offset=Vector3.new(math.cos(angle*math.pi/4)*radius,0,math.sin(angle*math.pi/4)*radius)
+      local hit=workspace:Raycast(pos+offset+Vector3.new(0,5,0),Vector3.new(0,-105,0),params)
+      if hit and hit.Normal.Y>=.7 then
+       local safe=S.checkCollectionGround(hit.Position+Vector3.new(0,height+.15,0))
+       if safe and(safe-pos).Magnitude<=range then
+        local rejected=false for _,bad in ipairs(C.unsafeLandings)do if os.clock()<bad.untilAt and(safe-bad.pos).Magnitude<5 then rejected=true break end end
+        if not rejected then destination=safe break end
+       end
+      end
+     end
     end
+    if destination then break end
    end
-  end
-  if not destination then C.status='Waiting for safe ground near Christmas target'return false end
+   if not destination then C.status='Waiting for safe ground near '..C.lastMoveTarget.name return false end
   C:Save()local ok,reason=S.travelTo(CFrame.new(destination),valid,true)
   if not ok then
    if S.travelSuspended then C.unsafeLandings[#C.unsafeLandings+1]={pos=destination,untilAt=os.clock()+120}end
    C.status='Travel waiting: '..tostring(reason or 'endpoint / server position')return false end
-  return root()and(root().Position-pos).Magnitude<=math.max(range,5)
+   return root()and(root().Position-pos).Magnitude<=range+.1
  end
  S.ChristmasBaseBusy=S.ChristmasBaseBusy or S.characterTaskBusy
  local previousBusy=S.ChristmasBaseBusy
@@ -8877,7 +8888,7 @@ return function(S)
   C.status=ok and 'Christmas map confirmed'or 'Map travel unconfirmed; waiting'if ok then record('confirmed','Entered Christmas map')end return ok
  end
  local function questStep()
-  for _,id in ipairs({'RepairClock','RetrieveChristmasItems','RepairChristmasTree','HollyHammer'})do
+   for _,id in ipairs({'RepairClock','RetrieveChristmasItems','RepairChristmasTree','HollyHammer','FixBrokenBulb'})do
    if not Quest.IsQuestCompleted(P,id)then
     local state=Quest.GetQuestState(P,id)local npc=Quest.GetQuestNpc(id)
     C.status=id..': '..state
@@ -8891,6 +8902,24 @@ return function(S)
       if waitFor(function()return Quest.IsQuestCompleted(P,id)end,6)then C.counts.quests+=1 record('confirmed','Completed '..id)end
      end
     else
+      if id=='FixBrokenBulb'then
+       local bulbName=Bulb.GetBrokenBulbName(P)
+       local bulb
+       for _,candidate in ipairs(CS:GetTagged(Bulb.TAG))do
+        if candidate.Name==bulbName and candidate:IsDescendantOf(workspace)then bulb=candidate break end
+       end
+       if not bulb then C.status='FixBrokenBulb: waiting for '..bulbName..' to load'return false end
+       C.status='FixBrokenBulb: travelling to '..bulbName
+       if not move(bulb,Bulb.CLICK_RANGE-5)then return false end
+       if QuestClient.FixBrokenBulb(bulb)then
+        if waitFor(function()return Quest.IsQuestCompleted(P,id)or Quest.IsTargetCollected(P,id,Bulb.TARGET_NAME)end,5)then
+         C.actionConfirmed=true C.counts.quests+=1 record('confirmed','Fixed '..bulbName)
+         return true
+        end
+       end
+       C.status='FixBrokenBulb: interaction unconfirmed; retrying soon'
+       return false
+      end
      local found=false
      for _,target in ipairs(CS:GetTagged(Quest.TARGET_TAG))do
       if target:IsDescendantOf(workspace)and target:GetAttribute('QuestName')==id and Quest.CanCollectTarget(P,id,target.Name)then
@@ -8958,18 +8987,32 @@ return function(S)
   return nearest,point,key,tracked
  end
  local function collectCandy()
-  local started=os.clock()local before=balance()local visits=0 local removed=0
+   local started=os.clock()local before=balance()local visits=0 local removed=0 local retries=0 local unconfirmed=0
   while valid()and visits<10 and os.clock()-started<8 do
    local target,point,key,tracked=nearestCandy()if not target then break end
    visits+=1 C.status='Collecting Candy Canes: '..visits..'/10'
-   if move(point,math.max(2,Constants.CandyCane.CollectRange-.5))then
-    waitFor(function()return not target.Parent or(tracked and key and tracked[key]==nil)end,1.2)
-    if not target.Parent or(tracked and key and tracked[key]==nil)then removed+=1 else C.nextAt[target]=os.clock()+3 end
-   else C.nextAt[target]=os.clock()+5 end
+    local targetBalance=balance()
+    local function picked()return not target.Parent or(tracked and key and tracked[key]==nil)end
+    if move(point,math.max(2,Constants.CandyCane.CollectRange-.8))then
+     if not waitFor(picked,.55)and valid()and target.Parent then
+      retries+=1
+      C.status='Candy Cane: retrying close pickup'
+      if move(point,math.max(2,Constants.CandyCane.CollectRange-1.2))then waitFor(picked,.55)end
+     end
+     if picked()then
+      removed+=1
+      if not waitFor(function()return balance()>targetBalance end,.35)and key and valid()then
+       -- The native client removes the model before the server confirms the award.
+       -- Repeat the same pickup id once while still in range if the award is missing.
+       R.CollectCandyCane:FireServer(key)
+       retries+=1
+       if not waitFor(function()return balance()>targetBalance end,.65)then unconfirmed+=1 end
+      end
+     else C.nextAt[target]=os.clock()+1.5 end
+    else C.nextAt[target]=os.clock()+2 end
   end
-  if visits>0 then pause(.25)end
   local gained=math.max(0,balance()-before)
-  C.counts.candy+=gained C.metrics.candySweep={seconds=os.clock()-started,visited=visits,removed=removed,gained=gained}
+   C.counts.candy+=gained C.metrics.candySweep={seconds=os.clock()-started,visited=visits,removed=removed,retries=retries,unconfirmed=unconfirmed,gained=gained}
   if gained>0 then record('confirmed','Candy sweep +'..gained..' / '..visits..' targets')end
   C.lastCandySweep=os.clock()
   return visits>0
@@ -8978,13 +9021,22 @@ return function(S)
   if not Elf.CanWakeElves(P)then C.status='Elves require HollyHammer quest'return false end
   for _,chair in ipairs(CS:GetTagged('ElfChair'))do
    if chair:IsDescendantOf(workspace)and Elf.IsElfSleeping(P,chair.Name)and(os.clock()-(C.nextAt[chair]or 0))>0 then
-    C.status='Waking elf: '..chair.Name
-    if move(chair,7)then
-     R.WakeElf:FireServer(chair.Name)C.nextAt[chair]=os.clock()+8
-     if waitFor(function()return not Elf.IsElfSleeping(P,chair.Name)end,5)then C.actionConfirmed=true C.counts.elves+=1 record('confirmed','Elf awake: '..chair.Name)pause(2)end
-     return true
-    end
-    C.nextAt[chair]=os.clock()+15 return false
+     C.status='Waking elf: approaching '..chair.Name
+     if not move(chair,7)then C.nextAt[chair]=os.clock()+3 return false end
+     for attempt=1,2 do
+      if not valid()or not Elf.IsElfSleeping(P,chair.Name)then break end
+      C.status='Waking elf: sending interaction '..attempt..'/2 • '..chair.Name
+      R.WakeElf:FireServer(chair.Name)
+      if waitFor(function()return not Elf.IsElfSleeping(P,chair.Name)end,2)then break end
+      if attempt==1 and not move(chair,6.5)then break end
+     end
+     if not Elf.IsElfSleeping(P,chair.Name)then
+      C.actionConfirmed=true C.counts.elves+=1 record('confirmed','Elf awake: '..chair.Name)
+      C.nextAt[chair]=os.clock()+8 pause(.35)
+      return true
+     end
+     C.status='Elf interaction unconfirmed; retrying soon: '..chair.Name
+     C.nextAt[chair]=os.clock()+3 return false
    end
   end
   return false
@@ -8993,14 +9045,25 @@ return function(S)
   local w=world()local folder=w and w:FindFirstChild('ForestAnimals')if not folder then return false end
   for _,animal in ipairs(folder:GetChildren())do
    if animal:IsA('Model')and animal.PrimaryPart and not animal:GetAttribute('Petted')and os.clock()>(C.nextAt[animal]or 0)then
-    C.status='Petting forest animal'
-    if move(animal,5)then
-     local before=balance()R.PetForestAnimal:FireServer(animal)C.nextAt[animal]=os.clock()+20
-     if waitFor(function()return not animal.Parent or animal:GetAttribute('Petted')==true or balance()>before end,7)then C.actionConfirmed=true C.counts.animals+=1 record('confirmed','Animal pet confirmed')end
-     waitFor(function()return not root()or not root():FindFirstChild('PetAlignPosition')end,5)
-     return true
-    end
-    C.nextAt[animal]=os.clock()+15 return false
+     C.status='Petting forest animal: approaching'
+     if not move(animal,4.5)then C.nextAt[animal]=os.clock()+3 return false end
+     local before=balance()
+     local function confirmed()return not animal.Parent or animal:GetAttribute('Petted')==true or balance()>before end
+     for attempt=1,2 do
+      if not valid()or confirmed()then break end
+      C.status='Petting forest animal: sending interaction '..attempt..'/2'
+      R.PetForestAnimal:FireServer(animal)
+      if waitFor(confirmed,2)then break end
+      if attempt==1 and not move(animal,4)then break end
+     end
+     if confirmed()then
+      C.actionConfirmed=true C.counts.animals+=1 record('confirmed','Animal pet confirmed')
+      C.nextAt[animal]=os.clock()+8
+      if root()and root():FindFirstChild('PetAlignPosition')then waitFor(function()return not root()or not root():FindFirstChild('PetAlignPosition')end,2)end
+      return true
+     end
+     C.status='Pet interaction unconfirmed; retrying soon'
+     C.nextAt[animal]=os.clock()+3 return false
    end
   end
   return false
@@ -9128,54 +9191,29 @@ return function(S)
  local function needsPresent(id)
   return C.config.presents and (data().Presents or {})[id]~=true
  end
- local presentCache={nextScan=0}
+  local MapPresentService=require(service.MapPresentService)
  local function findMapPresent()
   if not needsPresent('MapPresent')then return nil end
-  local w=world()if not w then return nil end
-  if os.clock()<presentCache.nextScan then
-   local n=presentCache.node local prompt=presentCache.prompt
-   if n and n:IsDescendantOf(w)and prompt and prompt.Parent and prompt.Enabled then return n,prompt end
-   return nil
-  end
-  presentCache.nextScan=os.clock()+2 presentCache.node=nil presentCache.prompt=nil
-  local r=root()local nearest
-  for _,n in ipairs(w:GetDescendants())do
-   -- Display presents and scenery are never collectible targets.
-   if n.Name=='MapPresent'and(n:IsA('Model')or n:IsA('BasePart'))and not CS:HasTag(n,'ChristmasPresent')then
-    local prompt=n:FindFirstChildWhichIsA('ProximityPrompt',true)
-    local pos=position(n)
-    if prompt and prompt.Enabled and pos and r then
-     local distance=(r.Position-pos).Magnitude
-     if not nearest or distance<nearest then
-      nearest=distance presentCache.node=n presentCache.prompt=prompt
-     end
-    end
-   end
-  end
-  return presentCache.node,presentCache.prompt
+   local folder=MapPresentService.GetFolder()
+   local expires=folder:GetAttribute(MapPresentService.ENDS_AT_ATTRIBUTE)
+   if expires and expires<=workspace:GetServerTimeNow()then return nil end
+   return MapPresentService.GetActiveSpawn()
  end
  local function collectMapPresent()
-  local n,prompt=findMapPresent()
-  if not n or not prompt then return false end
-  if type(fireproximityprompt)~='function'then C.status='Map Present: executor cannot activate native prompt' return false end
+   local n=findMapPresent()
+   if not n then return false end
   C.status='Travelling to village Map Present'
-  local target=prompt.Parent
-  local range=math.min(6,math.max(1,prompt.MaxActivationDistance-1))
-  if not move(target,range)or not valid()or not prompt.Parent or not prompt.Enabled then return false end
-  local r=root()local pos=position(target)
-  if not r or not pos or(r.Position-pos).Magnitude>prompt.MaxActivationDistance then return false end
-  elevate()
-  fireproximityprompt(prompt)
-  presentCache.nextScan=os.clock()+5
+   if not move(n,Constants.MapPresent.PickupRange-2)or not valid()or findMapPresent()~=n then return false end
+   R.CollectMapPresent:FireServer()
   if waitFor(function()return(data().Presents or{}).MapPresent==true end,5)then
    C.actionConfirmed=true C.counts.presents=(C.counts.presents or 0)+1
    record('confirmed','Map Present ownership confirmed')return true
   end
-  C.status='Map Present not yet confirmed; waiting before retry'
+   C.status='Map Present not yet confirmed; retrying while spawned'
   return false
  end
  local function pendingQuests()
-  for _,id in ipairs({'RepairClock','RetrieveChristmasItems','RepairChristmasTree','HollyHammer'})do
+   for _,id in ipairs({'RepairClock','RetrieveChristmasItems','RepairChristmasTree','HollyHammer','FixBrokenBulb'})do
    if not Quest.IsQuestCompleted(P,id)then return true end
   end
   return false
@@ -9219,6 +9257,9 @@ return function(S)
    if needsPresent('MapPresent')then list[#list+1]='village Map Present spawn / native prompt'end
    list[#list+1]='present rewards are random; ownership must be confirmed by the server'
   end
+  if self.config.workshop then list[#list+1]=Workshop.IsOpen()and'Workshop task progress'or('Workshop opens in '..Workshop.GetSecondsLeft()..'s')end
+  if self.config.flyingPresent then list[#list+1]='Flying Present '..math.ceil(Flying.GetCooldownTimeLeft(P))..'s cooldown'end
+  if self.config.peppermint then list[#list+1]='Peppermint '..tostring(select(1,Peppermint.GetPeppermintState(P)))..' available'end
   return #list>0 and('Waiting: '..table.concat(list,' | '))or 'No Christmas task enabled'
  end
  function C:Step()
@@ -9278,13 +9319,98 @@ return function(S)
    end,'Christmas quests')
    if worked or not ran then return end
   end
+  -- Christmas systems introduced after the original farm routes.
+  local function workshopReady()
+   return Workshop.IsOpen() and Workshop.CanClaimTask(P) and os.clock()>(C.nextAt.workshop or 0)
+  end
+  local function claimWorkshop()
+   if not Workshop.CanClaimTask(P)then return false end
+   local before=Workshop.GetTaskIndex(P)
+   R.ClaimSantasWorkshopTask:FireServer()
+   local ok=waitFor(function()return Workshop.GetTaskIndex(P)>before end,5)
+   C.nextAt.workshop=os.clock()+(ok and 1 or 8)
+   if ok then C.counts.workshop=(C.counts.workshop or 0)+1 record('confirmed','Claimed Santa workshop task '..before)end
+   return ok
+  end
+  local function peppermintReady()
+   return os.clock()>(C.nextAt.peppermint or 0) and(not Peppermint.HasTalked(P) or select(1,Peppermint.GetPeppermintState(P))>0)
+  end
+  local function doPeppermint()
+   if not Peppermint.HasTalked(P)then
+    local npc=Peppermint.GetNpc()
+    if not npc or not move(npc,24)then return false end
+    if not PeppermintClient.Talk()then return false end
+    if not waitFor(function()return Peppermint.HasTalked(P)end,5)then return false end
+   end
+   local amount=select(1,Peppermint.GetPeppermintState(P))
+   if amount<=0 then C.nextAt.peppermint=os.clock()+10 return false end
+   local buttons={}
+   for _,gui in P.PlayerGui:GetChildren()do
+    for _,button in gui:GetDescendants()do
+     if button.Name=='Peppermint' and button:IsA('ImageButton') and button.Visible then buttons[#buttons+1]=button end
+    end
+   end
+   table.sort(buttons,function(a,b)return(a:GetAttribute('SpawnId')or 0)>(b:GetAttribute('SpawnId')or 0)end)
+   local clicked=0
+   for _,button in buttons do
+    if not valid() or clicked>=math.min(amount,6)then break end
+    if button.Parent and type(getconnections)=='function'then
+     for _,connection in getconnections(button.Activated)do
+      if connection.Enabled and type(connection.Function)=='function'then
+       local ok=pcall(connection.Function)
+       if ok then clicked+=1 break end
+      end
+     end
+     task.wait(.18)
+    end
+   end
+   C.nextAt.peppermint=os.clock()+(clicked>0 and 1 or 5)
+   if clicked>0 then C.counts.peppermint=(C.counts.peppermint or 0)+clicked end
+   return clicked>0
+  end
+  local function flyingReady()
+   return os.clock()>(C.nextAt.flyingPresent or 0)and(Flying.IsCaught(P)or FlyingClient.IsChasing()or not Flying.IsOnCooldown(P))
+  end
+  local function doFlyingPresent()
+   local npc=Flying.GetNpc()
+   if not npc then C.nextAt.flyingPresent=os.clock()+8 return false end
+   if Flying.IsCaught(P)then
+    if not move(npc,24)then return false end
+    local before=Flying.IsCaught(P)
+    if not FlyingClient.TurnIn()then return false end
+    local ok=waitFor(function()return before and not Flying.IsCaught(P)end,5)
+    C.nextAt.flyingPresent=os.clock()+(ok and 10 or 6)
+    if ok then C.counts.flyingPresent=(C.counts.flyingPresent or 0)+1 record('confirmed','Returned Flying Present')end
+    return ok
+   end
+   if not FlyingClient.IsChasing()then
+    if not move(npc,24) or not FlyingClient.Throw()then return false end
+    if not waitFor(function()return FlyingClient.IsChasing()or Flying.IsCaught(P)end,5)then C.nextAt.flyingPresent=os.clock()+8 return false end
+   end
+   local model=Flying.GetModel()local spawn=model and model:FindFirstChild('SpawnPart')
+   local gift
+   if not waitFor(function()gift=spawn and spawn:FindFirstChildWhichIsA('Model')return gift and gift.PrimaryPart end,3)then C.status='Flying Present: waiting for spawned gift' C.nextAt.flyingPresent=os.clock()+2 return false end
+   -- The native gift stays airborne during its flight; travel after it lands.
+   if not pause(Constants.FlyingPresent.FlightTime+.2)then return false end
+   if not FlyingClient.IsChasing()then C.status='Flying Present: chase ended before pickup' C.nextAt.flyingPresent=os.clock()+8 return false end
+   if not move(gift.PrimaryPart,math.max(3,Constants.FlyingPresent.PickupRange-1))then C.status='Flying Present: could not reach landing spot' return false end
+   if Flying.IsCaught(P)then return true end
+   R.CollectFlyingPresent:FireServer()
+   local ok=waitFor(function()return Flying.IsCaught(P)end,4)
+   C.nextAt.flyingPresent=os.clock()+(ok and 1 or 8)
+   return ok
+  end
+  C.actions.claimWorkshop=claimWorkshop C.actions.doFlyingPresent=doFlyingPresent C.actions.doPeppermint=doPeppermint
   local tasks={
-   {name='Village Map Present',enabled=self.config.presents,ready=function()return type(fireproximityprompt)=='function'and findMapPresent()~=nil end,run=collectMapPresent},
+    {name='Village Map Present',enabled=self.config.presents,ready=function()return findMapPresent()~=nil end,run=collectMapPresent},
    {name='Fisherman',enabled=self.config.fisherman or needsPresent('FishermanPresent'),ready=function()return os.clock()>(self.nextAt.fish or 0)and(self.fishPending~=nil or Fisher.CanReturnFishingRod(P)or(Fisher.IsFishing(P)and Fisher.GetFishCrateAmount(P)>0))end,run=fishing},
    {name='Elves',enabled=self.config.elves or needsPresent('ElfPresent'),ready=elfReady,run=wakeElf},
    {name='Forest animals',enabled=self.config.animals or needsPresent('ReindeerPresent'),ready=animalReady,run=petAnimal},
    {name='Yeti',enabled=self.config.yeti or needsPresent('YetiPresent'),ready=function()return os.clock()>(self.nextAt.yeti or 0)and not Yeti.IsOnCooldown(P)end,run=yetiRoute},
    {name='Christmas shop',enabled=self.config.shop,ready=shopReady,run=shopStep},
+   {name='Santa workshop',enabled=self.config.workshop,ready=workshopReady,run=claimWorkshop},
+   {name='Flying Present',enabled=self.config.flyingPresent,ready=flyingReady,run=doFlyingPresent},
+   {name='Peppermint',enabled=self.config.peppermint,ready=peppermintReady,run=doPeppermint},
   }
   local resumeInfo local oldest
   for _,taskInfo in ipairs(tasks)do
@@ -9392,7 +9518,7 @@ return function(S)
  end
  function C:QuestSummary()
   local rows={'RepairSleigh: '..(Quest.CanTravel(P)and 'Completed'or 'Not completed')}
-  for _,id in ipairs({'RepairClock','RetrieveChristmasItems','RepairChristmasTree','HollyHammer'})do rows[#rows+1]=id..': '..Quest.GetQuestState(P,id)end
+  for _,id in ipairs({'RepairClock','RetrieveChristmasItems','RepairChristmasTree','HollyHammer','FixBrokenBulb'})do rows[#rows+1]=id..': '..Quest.GetQuestState(P,id)end
   return table.concat(rows,'\n')
  end
  function C:PresentSummary()
@@ -9427,6 +9553,10 @@ return function(S)
   toggle('06 | Yeti','Auto Yeti quiet route','yeti')
   status('06 | Yeti','Yeti status',function()return 'Cooldown: '..math.ceil(Yeti.GetCooldownTimeLeft(P))..'s | Wins confirmed: '..C.counts.yeti end)
   toggle('07 | Presents & diagnostics','Auto collect Christmas Presents','presents')
+   toggle('08 | New Christmas activities','Auto Santa workshop claims','workshop')
+   toggle('08 | New Christmas activities','Auto Flying Present','flyingPresent')
+   toggle('08 | New Christmas activities','Auto Peppermint','peppermint')
+   status('08 | New Christmas activities','New activity status',function()return 'Workshop: '..tostring(Workshop.GetClaimedCount(P))..' / '..tostring(Workshop.GetTaskCount())..' | Open: '..tostring(Workshop.IsOpen())..' | Claims: '..tostring(C.counts.workshop or 0)..'\nFlying Present cooldown: '..math.ceil(Flying.GetCooldownTimeLeft(P))..'s | Returned: '..tostring(C.counts.flyingPresent or 0)..'\nPeppermints: '..tostring(select(1,Peppermint.GetPeppermintState(P)))..' | Taps: '..tostring(C.counts.peppermint or 0)end)
   status('07 | Presents & diagnostics','Present collection status',function()
    local owned=data().Presents or{}local count=0 local total=0
    for id in pairs(Presents)do total+=1 if owned[id]==true then count+=1 end end
@@ -9439,7 +9569,7 @@ return function(S)
   status('07 | Presents & diagnostics','Christmas Presents',function()return C:PresentSummary()end)
   status('07 | Presents & diagnostics','Christmas last error',function()return C.lastError~=''and C.lastError or 'None'end)
  end
- local interruptible={['Village Map Present']=true,Fisherman=true,Elves=true,['Forest animals']=true,Yeti=true,['Christmas quests']=true,['Christmas shop']=true}
+  local interruptible={['Santa workshop']=true,['Flying Present']=true,Peppermint=true,['Village Map Present']=true,Fisherman=true,Yeti=true,['Christmas quests']=true,['Christmas shop']=true}
  task.spawn(function()
   while C.alive and S.running and E.BlueFarm==S do
    if C.config.enabled and C.config.candy and S.enabled and not C.manual and not C.nativeHold and not C.preemptRequested and interruptible[C.operation]and C:HasPendingCandy()then
@@ -9452,7 +9582,7 @@ return function(S)
    task.wait(.15)
   end
  end)
- C.actions={repair=repair,enterMap=enterMap,questStep=questStep,collectCandy=collectCandy,wakeElf=wakeElf,petAnimal=petAnimal,shopStep=shopStep,fishing=fishing,yetiRoute=yetiRoute,collectMapPresent=collectMapPresent}
+ C.actions={repair=repair,enterMap=enterMap,questStep=questStep,collectCandy=collectCandy,wakeElf=wakeElf,petAnimal=petAnimal,shopStep=shopStep,fishing=fishing,yetiRoute=yetiRoute,collectMapPresent=collectMapPresent,claimWorkshop=claimWorkshop,doFlyingPresent=doFlyingPresent,doPeppermint=doPeppermint}
  task.spawn(function()while C.alive and S.running and E.BlueFarm==S do
   for key in pairs(C.nextAt)do if typeof(key)=='Instance'and not key.Parent then C.nextAt[key]=nil end end
   C.heartbeat=os.clock()
@@ -9460,7 +9590,7 @@ return function(S)
    elevate()C.manual=#C.queue>0 local ok,err=xpcall(function()C:Step()end,debug.traceback)C.manual=false
    if not ok then C.lastError=tostring(err)C.status='Christmas worker error'record('error',C.lastError)end
   end
-  task.wait(.7)
+   task.wait(.2)
  end end)
  record('ready','Christmas controller installed')return C
 end

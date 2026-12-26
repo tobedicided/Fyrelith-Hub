@@ -2654,6 +2654,8 @@ task.spawn(function()
  
  if S.rewardMenuOpen() then S.buyStatus="Paused for native rewards menu" return end
  if not config.autoBuy then S.buyStatus="Auto Buy is OFF" return end
+ local workshopCap=S.Christmas and S.Christmas.workshopPurchaseCap
+ if workshopCap and B.GetTotalBoxInventoryAmount(P)>=workshopCap then S.buyStatus="Workshop: enough lockers queued for current objective" return end
  if config.autoSellLockers then
   local total=0
   for _,variants in D.GetData().Inventory.Boxes do for _,entry in variants do total+=entry.Amount or 0 end end
@@ -8637,9 +8639,9 @@ return function(S)
  local priorOwner=E.BlueFarmChristmasShopOwner
  if priorOwner and priorOwner~=previous and priorOwner.Stop then priorOwner:Stop()end
  if previous and previous.Stop then previous:Stop()end
- local C={alive=true,config={enabled=false,unlock=true,quests=true,repeatableQuests=true,candy=true,elves=true,animals=true,fisherman=true,yeti=true,presents=false,shop=false,workshop=false,flyingPresent=false,peppermint=false,budget=0,reserve=0,purchaseLimit=1,communityCode='',shopTargets={}},
+ local C={alive=true,config={enabled=false,unlock=true,quests=true,repeatableQuests=true,candy=true,elves=true,animals=true,fisherman=true,yeti=true,presents=false,shop=false,workshopExecute=false,workshop=false,flyingPresent=false,peppermint=false,budget=0,reserve=0,purchaseLimit=1,communityCode='',shopTargets={}},
   status='Ready',lastError='',counts={quests=0,elves=0,animals=0,candy=0,fish=0,yeti=0,purchases=0,workshop=0,flyingPresent=0,peppermint=0},spent=0,queue={},nextAt={},log={},connections={}}
- if previous then C.counts=table.clone(previous.counts)C.log=table.clone(previous.log)C.spent=previous.spent end
+ if previous then C.counts=table.clone(previous.counts)C.log=table.clone(previous.log)C.spent=previous.spent C.workshopRewardEvidence=previous.workshopRewardEvidence end
  C.metrics={actions=0,idleCycles=0,blockedForeign=0,waits=0,byTask={},interruptionsByTask={},resumesByTask={}}
  C.resumePending=previous and table.clone(previous.resumePending or {})or{}
  S.Christmas=C
@@ -8649,7 +8651,8 @@ return function(S)
  local Bulb=require(service.BrokenBulbService)
  local Native=require(RS.Client.Core.ChristmasClient)local Elf=require(service.ElfWorkshopService)
  local Fisher=require(service.FishermanService)local Yeti=require(service.YetiService)local Currency=require(service.CurrencyService)
- local Shop=require(service.ChristmasShopService)local Inventory=require(service.InventoryService)
+ local Shop=require(service.ChristmasShopService)local Inventory=require(service.InventoryService)local Items=require(service.ItemService)
+ local Weather=require(service.WeatherService)local Potion=require(service.PotionService)
   local Workshop=require(service.SantasWorkshopService)local Flying=require(service.FlyingPresentService)local Peppermint=require(service.PeppermintService)
   local FlyingClient=require(RS.Client.Core.FlyingPresentClient)local PeppermintClient=require(RS.Client.Core.PeppermintClient)
  local Library=RS.Shared.Core.Storage.Game local Quests=require(Library.ChristmasQuestsLibrary)
@@ -8677,7 +8680,7 @@ return function(S)
  function C:Save()
   if not writefile then return end
   pcall(function()if makefolder then pcall(makefolder,'FyrelithCache')pcall(makefolder,'FyrelithCache/BlueLockFarm')end
-   local text=HTTP:JSONEncode({schema=2,config=self.config,pending=self.pending,spent=self.spent,purchases=self.counts.purchases,active=self.operation,fishPending=self.fishPending})
+   local text=HTTP:JSONEncode({schema=2,config=self.config,pending=self.pending,spent=self.spent,purchases=self.counts.purchases,active=self.operation,fishPending=self.fishPending,rewardEvidence=self.workshopRewardEvidence})
    if text~=self.lastSaved then writefile(path,text)self.lastSaved=text end end)
  end
  if readfile then local ok,v=pcall(function()return HTTP:JSONDecode(readfile(path))end)
@@ -8689,6 +8692,7 @@ return function(S)
    C.config.purchaseLimit=math.clamp(math.floor(tonumber(C.config.purchaseLimit)or 1),1,100)
    if type(v.pending)=='table'then C.pending=v.pending end
    if type(v.fishPending)=='table'then C.fishPending=v.fishPending end
+   if type(v.rewardEvidence)=='table'and not C.workshopRewardEvidence then C.workshopRewardEvidence=v.rewardEvidence end
    if v.active then C.config.enabled=false C.status='Previous Christmas task interrupted; enable to resume'end
    C.spent=math.max(0,tonumber(v.spent)or 0)C.counts.purchases=math.max(0,tonumber(v.purchases)or 0)
   end
@@ -8839,6 +8843,7 @@ return function(S)
   return interrupted or(ok and result),true
  end
  function C:Stop()
+  if self.RestoreWorkshopExecution then self:RestoreWorkshopExecution()end
   self.alive=false if S.cancelSharedTravel and S.christmasBusy then S.cancelSharedTravel()end
   for _,c in ipairs(self.connections)do c:Disconnect()end
   if self.shopModule and self.shopModule.Close==self.closeGuard then self.shopModule.Close=self.nativeClose end
@@ -8848,6 +8853,7 @@ return function(S)
  end
  function C:SetEnabled(value)
   self.config.enabled=value==true
+  if not value and self.RestoreWorkshopExecution then self:RestoreWorkshopExecution()end
   if not value and S.cancelSharedTravel and S.christmasBusy then S.cancelSharedTravel()end
   self:Save()
  end
@@ -9220,14 +9226,187 @@ return function(S)
   else C.status='Yeti attempt finished; waiting for reward / cooldown'C.nextAt.yeti=os.clock()+15 end
   return true
  end
+ local function yetiSlip()
+  if Yeti.IsOnCooldown(P)then return false end
+  local w=world()local area=w and w:FindFirstChild('Yeti')
+  local field=area and area:FindFirstChild('YetiMineField')
+  local peel
+  if area and field then
+   for _,candidate in ipairs(area:QueryDescendants('BasePart'))do
+    if candidate.Name=='BananaPeel'and Yeti.IsInMineField(candidate.Position,field,0)then peel=candidate break end
+   end
+  end
+  if not peel then C.status='Workshop: waiting for Yeti banana peel to load' return false end
+  local before=Workshop.GetTaskProgress(P)
+  C.status='Workshop: starting Yeti peel attempt'
+  local yetiModel=area:FindFirstChild('yeti_fixed')
+  local away=yetiModel and(peel.Position-Yeti.GetYetiPosition(yetiModel))or field.CFrame.LookVector
+  away=Vector3.new(away.X,0,away.Z)
+  if away.Magnitude<.1 then away=field.CFrame.LookVector end
+  local start=peel.Position+away.Unit*6+Vector3.new(0,3,0)
+  if not Yeti.IsInMineField(start,field,0)then start=peel.Position+Vector3.new(0,3,0)end
+  if not move(start,3)then return false end
+  require(RS.Client.Core.Classes.SleepingYeti).Start()
+  if not pause(.5)then return false end
+  local human=P.Character and P.Character:FindFirstChildOfClass('Humanoid')
+  if not human then return false end
+  human:MoveTo(peel.Position+Vector3.new(0,2,0))
+  local ok=waitFor(function()return Workshop.GetTaskProgress(P)>before end,8)
+  if root()then human:MoveTo(root().Position)end
+  C.nextAt.yeti=os.clock()+(ok and 1 or 5)
+  if ok then record('confirmed','Workshop Yeti peel slip counted')else C.status='Workshop Yeti slip not confirmed; retrying after cooldown'end
+  return ok
+ end
  -- Present ownership is confirmed only by replicated Christmas player data.
  local function needsPresent(id)
   return C.config.presents and (data().Presents or {})[id]~=true
  end
  local function workshopNeeds(taskType)
-  if not (C.config.workshop or needsPresent('MysteryPresent1'))or Workshop.IsTaskComplete(P)then return false end
+  if not (C.config.workshop or C.config.workshopExecute or needsPresent('MysteryPresent1'))or Workshop.IsTaskComplete(P)then return false end
   local current=Workshop.GetCurrentTask(P)
   return current~=nil and current.TaskType==taskType
+ end
+ function C:RestoreWorkshopExecution()
+  for key,entry in pairs(self.workshopManaged or{})do entry.owner[key]=entry.before end
+  if self.workshopRollSelection then
+   local saved=self.workshopRollSelection
+   local targets=S.options[saved.kind=='RollGrade'and'gradeTargets'or'traitTargets']
+   table.clear(targets)for name,value in pairs(saved.targets)do targets[name]=value end
+   if saved.selected and saved.selected~=saved.beforeUnit then S.reservedUnits[saved.selected]=nil end
+   S.options.unit=saved.beforeUnit
+   if saved.beforeUnit then S.reservedUnits[saved.beforeUnit]=true end
+   if S.refreshSelectedUnit then S.refreshSelectedUnit()end
+   self.workshopRollSelection=nil
+  end
+  if self.workshopFilter then
+   table.clear(S.conveyor.boxes)for name,value in pairs(self.workshopFilter.boxes)do S.conveyor.boxes[name]=value end
+   table.clear(S.conveyor.variants)for name,value in pairs(self.workshopFilter.variants)do S.conveyor.variants[name]=value end
+   self.workshopFilter=nil
+  end
+  self.workshopManaged={} self.workshopPurchaseCap=nil self.workshopMode=nil
+ end
+ function C:SyncWorkshopExecution()
+  local current=Workshop.GetCurrentTask(P)
+  local active=self.config.enabled and self.config.workshopExecute and S.enabled and current and not Workshop.IsTaskComplete(P)
+  local kind=current and current.TaskType
+  local desired={}
+  local function enable(owner,key,value)desired[key]={owner=owner,value=value==nil and true or value}end
+  if self.workshopRollSelection and(self.workshopRollSelection.kind~=kind or not active)then
+   local saved=self.workshopRollSelection
+   local targets=S.options[saved.kind=='RollGrade'and'gradeTargets'or'traitTargets']
+   table.clear(targets)for name,value in pairs(saved.targets)do targets[name]=value end
+   if saved.selected and saved.selected~=saved.beforeUnit then S.reservedUnits[saved.selected]=nil end
+   S.options.unit=saved.beforeUnit
+   if saved.beforeUnit then S.reservedUnits[saved.beforeUnit]=true end
+   if S.refreshSelectedUnit then S.refreshSelectedUnit()end
+   self.workshopRollSelection=nil
+  end
+  if active then
+   if kind=='PurchaseBox'then enable(S.conveyor,'autoBuy')enable(S.options,'stopAtFilter',false)
+   elseif kind=='OpenLocker'then
+    enable(S.conveyor,'spawnBestLocker')enable(S.options,'fastOpen')enable(S.conveyor,'autoBuy')enable(S.options,'stopAtFilter',false)
+    if not current.Filter then self.workshopPurchaseCap=math.max(0,current.Amount-Workshop.GetTaskProgress(P))end
+   elseif kind=='CollectFloatingItem'then enable(S.options,'mapCollect')enable(S.options,'events')
+   elseif kind=='LevelUpPlayerUnit'then enable(S.options,'strikerUpgrade')
+   elseif kind=='SellCrate'then enable(S.options,'autoSellCrates')
+   elseif kind=='CompleteObby'then enable(S.options,'autoObby')
+   elseif kind=='ClearTowerFloor'then enable(S.options,'tower')enable(S.options,'towerBest')enable(S.options,'towerLatest')
+   elseif(kind=='RollGrade'or kind=='RollTrait')and not(S.trainingQueueState and S.trainingQueueState.running)then
+    local token=kind=='RollGrade'and'Grade'or'Trait'
+    local target=kind=='RollGrade'and'UR'or'Sovereign'
+    local units=D.GetData().PlayerUnits or{}
+    local selected=self.workshopRollSelection and self.workshopRollSelection.selected
+    if not selected or not units[selected]then
+     for id,unit in pairs(units)do
+      if not unit.Equipped and unit[token]~=target and not require(service.PlayerUnitService).IsPercentageUnit(unit.PlayerUnitName)and not require(service.PlayerUnitService).IsPlayerUnitFavorited(P,id)and not S.reservedUnits[id]and not S.trainingQueueProtected[id]and not S.towerProtected[id]and not(S.towerActiveUnits[id]or S.tournamentProtected[id])then selected=id break end
+     end
+    end
+    if selected and Items.GetAmountOfItem(P,token)>0 then
+     if not self.workshopRollSelection then
+      local targets=S.options[kind=='RollGrade'and'gradeTargets'or'traitTargets']
+      self.workshopRollSelection={kind=kind,selected=selected,beforeUnit=S.options.unit,targets=table.clone(targets)}
+      table.clear(targets)targets[target]=true
+      S.reservedUnits[selected]=true
+      if S.refreshSelectedUnit then S.refreshSelectedUnit()end
+     end
+     enable(S.options,'unit',selected)enable(S.options,'noRollLimit')
+     if kind=='RollGrade'then enable(S.options,'grade')enable(S.options,'gradeCash',false)
+     else enable(S.options,'trait')end
+    end
+   end
+   if kind=='PurchaseBox'or kind=='OpenLocker'then enable(S.conveyor,'variantFilter')end
+   self.workshopMode=next(desired)and kind or nil
+  else self.workshopMode=nil end
+  self.workshopManaged=self.workshopManaged or{}
+  for key,entry in pairs(self.workshopManaged)do
+   if not desired[key]or desired[key].owner~=entry.owner then entry.owner[key]=entry.before self.workshopManaged[key]=nil end
+  end
+  for key,spec in pairs(desired)do
+   if not self.workshopManaged[key]then self.workshopManaged[key]={owner=spec.owner,before=spec.owner[key]}end
+   spec.owner[key]=spec.value
+  end
+  if self.workshopRollSelection and S.refreshSelectedUnit then S.refreshSelectedUnit()end
+  local filterMode=active and(kind=='PurchaseBox'or kind=='OpenLocker')and(kind..(current.Each and':each'or current.Filter and':rarest'or':normal'))or nil
+  if self.workshopFilter and self.workshopFilter.mode~=filterMode then
+   table.clear(S.conveyor.boxes)for name,value in pairs(self.workshopFilter.boxes)do S.conveyor.boxes[name]=value end
+   table.clear(S.conveyor.variants)for name,value in pairs(self.workshopFilter.variants)do S.conveyor.variants[name]=value end
+   self.workshopFilter=nil
+  end
+  if filterMode then
+   if not self.workshopFilter then self.workshopFilter={mode=filterMode,boxes=table.clone(S.conveyor.boxes),variants=table.clone(S.conveyor.variants)}end
+   local boxes=require(Library.BoxesLibrary)local variants=require(Library.VariantsLibrary)
+   for name in pairs(boxes)do S.conveyor.boxes[name]=name=='TeamZ' end
+   local allowed=current.Each and {FlowState=true,Predator=true,Shadow=true}or{Normal=true}
+   for name in pairs(variants)do S.conveyor.variants[name]=allowed[name]==true end
+  end
+  if not active or current.TaskType~='OpenLocker' or current.Filter then self.workshopPurchaseCap=nil end
+ end
+ local function workshopSpecialStep()
+  local current=Workshop.GetCurrentTask(P)
+  if not current or Workshop.IsTaskComplete(P)then return false end
+  local kind=current.TaskType
+  local before=Workshop.GetTaskProgress(P)
+  if kind=='ActivePotionEffects'then
+   local usable={'LuckPotion','CashPotion','GradeSpeedPotion','BluetoothPotion','DuckPotion','PumpkinPotion'}
+   local active=0 local available
+   for _,name in ipairs(usable)do
+    if Potion.IsPotionActive(P,name)then active+=1
+    elseif not available and Items.GetAmountOfItem(P,name)>0 then available=name end
+   end
+   if active>=current.Amount then C.status='Workshop: waiting for potion objective confirmation' return false end
+   if not available then C.status='Workshop: no unused potion type in inventory' return false end
+   C.status='Workshop: activating '..available..' ('..active..' / '..current.Amount..')'
+   local count=Items.GetAmountOfItem(P,available)
+   R.UseItem:FireServer(available)
+   local ok=waitFor(function()return Potion.IsPotionActive(P,available)or Items.GetAmountOfItem(P,available)<count end,3)
+   C.nextAt.workshopSpecial=os.clock()+(ok and 1 or 5)
+   return ok
+  elseif kind=='UseWeatherGlobe'then
+   if Weather.GetWeatherMachineBlockedReason()then C.status='Workshop: waiting for current weather to end' return false end
+   if not Weather.HasWeatherGlobePlaytime(P)then C.status='Workshop: weather machine requires 2 hours of playtime' return false end
+   local chosen
+   for _,name in ipairs({'MysteryGlobe','ChristmasGlobe','CosmicGlobe','SnowGlobe','GoldenGlobe','HalloweenGlobe'})do
+    if Items.GetAmountOfItem(P,name)>0 then chosen=name break end
+   end
+   if not chosen then C.status='Workshop: no usable Weather Globe in inventory' return false end
+   local hitbox=CS:GetTagged('WeatherMachineHitbox')[1]
+   if not hitbox or not hitbox:IsDescendantOf(workspace)then C.status='Workshop: weather machine not loaded' return false end
+   if P:GetAttribute('InChristmasMap')==true then C:Queue('home')return false end
+   if not move(hitbox,12)then C.status='Workshop: could not reach weather machine' return false end
+   local count=Items.GetAmountOfItem(P,chosen)
+   C.status='Workshop: using '..chosen
+   R.UseWeatherGlobe:FireServer(chosen)
+   local ok=waitFor(function()return Workshop.GetTaskProgress(P)>before or Items.GetAmountOfItem(P,chosen)<count end,5)
+   C.nextAt.workshopSpecial=os.clock()+(ok and 1 or 8)
+   return ok
+  elseif kind=='AttendWeather'then
+   local expected=current.Filter and current.Filter.WeatherName
+   if P:GetAttribute('InChristmasMap')~=true then return enterMap()end
+   C.status='Workshop: waiting in North Pole for '..tostring(expected)..' weather (current: '..tostring(Weather.GetCurrentWeather()or'none')..')'
+   C.nextAt.workshopSpecial=os.clock()+3
+   return false
+  end
+  return false
  end
   local MapPresentService=require(service.MapPresentService)
  local function findMapPresent()
@@ -9335,13 +9514,14 @@ return function(S)
   return #list>0 and('Waiting: '..table.concat(list,' | '))or 'No Christmas task enabled'
  end
  function C:Step()
+  self:SyncWorkshopExecution()
   if not valid()and #self.queue==0 then return end
   if #self.queue>0 then
    local action=self.queue[1] self.manual=true local ran=false
    if action=='shopUI'and self.nativeHold then
     table.remove(self.queue,1)self.manual=false self.pauseForMenu=false return
    end
-   own(function()
+   local worked=own(function()
     ran=true
     if action=='home'then
      self.status='Returning to main map'
@@ -9352,6 +9532,16 @@ return function(S)
      self.status=done and 'Main map confirmed'or 'Main map travel unconfirmed'
      if done then record('confirmed','Returned to main map')end
      return done
+    elseif action=='workshop'then
+     if not enterMap()then return false end
+     local hitbox
+     for _,candidate in ipairs(CS:GetTagged(Workshop.HITBOX_TAG))do if candidate:IsDescendantOf(workspace)then hitbox=candidate break end end
+     if not hitbox then self.status='Workshop location is still loading' return false end
+     self.status='Travelling to Santa workshop'
+     if not move(hitbox,10)then return false end
+     local near=root()and(root().Position-hitbox.Position).Magnitude<=Workshop.CLAIM_RANGE
+     if near then record('confirmed','Arrived at Santa workshop')end
+     return near
     elseif action=='repair'then return repair()
     elseif action=='shopUI'then return self:ShowNativeShop()
     else
@@ -9359,7 +9549,7 @@ return function(S)
      return enterMap()
     end
    end,'Manual '..action)
-   if ran then table.remove(self.queue,1)else self.status='Waiting for current movement: '..action end
+   if ran and(action~='workshop'or worked)then table.remove(self.queue,1)else self.status='Waiting for current movement: '..action end
    self.manual=false return
   end
   if not self.config.enabled or self.pauseForMenu or self.nativeHold then return end
@@ -9370,11 +9560,13 @@ return function(S)
    return
   end
   local flyingUrgent=Flying.IsCaught(P)or FlyingClient.IsChasing()
+  local baseWorkshopTask=self.workshopMode and ({PurchaseBox=true,OpenLocker=true,CollectFloatingItem=true,LevelUpPlayerUnit=true,SellCrate=true,CompleteObby=true,ClearTowerFloor=true,RollGrade=true,RollTrait=true})[self.workshopMode]
+  local specialWorkshopTask=self.config.workshopExecute and not Workshop.IsTaskComplete(P)and Workshop.GetCurrentTask(P)and({ActivePotionEffects=true,UseWeatherGlobe=true,AttendWeather=true})[Workshop.GetCurrentTask(P).TaskType]
   local flyingEnabled=self.config.repeatableQuests or self.config.flyingPresent or needsPresent('PresentPresent')
   local timedPriority=flyingUrgent or(flyingEnabled and not Flying.IsOnCooldown(P)and os.clock()>(self.nextAt.flyingPresent or 0))
-   or((self.config.workshop or needsPresent('MysteryPresent1'))and Workshop.CanClaimTask(P)and os.clock()>(self.nextAt.workshop or 0))
+   or((self.config.workshop or self.config.workshopExecute or needsPresent('MysteryPresent1'))and Workshop.CanClaimTask(P)and os.clock()>(self.nextAt.workshop or 0))
    or((self.config.animals or needsPresent('MysteryPresent2'))and goldenAnimalReady())
-   or((self.config.yeti or needsPresent('YetiPresent')or workshopNeeds('SneakPastYeti'))and not Yeti.IsOnCooldown(P)and os.clock()>(self.nextAt.yeti or 0))
+   or((self.config.yeti or needsPresent('YetiPresent')or workshopNeeds('SneakPastYeti')or workshopNeeds('LoseYetiAttempt'))and not Yeti.IsOnCooldown(P)and os.clock()>(self.nextAt.yeti or 0))
   if self.config.presents and not flyingUrgent then
    for _,urgent in ipairs({{name='Christmas Weather Present',find=findWeatherPresent,collect=collectWeatherPresent},{name='Village Map Present',find=findMapPresent,collect=collectMapPresent}})do
     if urgent.find()and os.clock()>(self.nextAt[urgent.name]or 0)then
@@ -9384,7 +9576,7 @@ return function(S)
     end
    end
   end
-  if not timedPriority and (self.config.candy or workshopNeeds('CollectCandyCanes'))and self:HasPendingCandy()and (self.candyBurst or 0)<3 then
+  if not timedPriority and not baseWorkshopTask and not specialWorkshopTask and (self.config.candy or workshopNeeds('CollectCandyCanes'))and self:HasPendingCandy()and (self.candyBurst or 0)<3 then
    self.drainingCandy=true
    if candyReady()then
     own(function()if not enterMap()then return false end return collectCandy()end,'Candy Canes')
@@ -9400,7 +9592,7 @@ return function(S)
   self.candyBurst=0
   cacheTargets()
   if not pendingQuests()then self.resumePending['Christmas quests']=nil if self.resumeTask=='Christmas quests'then self.resumeTask=nil end end
-  if not timedPriority and (self.config.quests or needsPresent('LightPresent'))and pendingQuests()and os.clock()>(self.nextAt.quest or 0)then
+  if not timedPriority and not baseWorkshopTask and not specialWorkshopTask and (self.config.quests or needsPresent('LightPresent'))and pendingQuests()and os.clock()>(self.nextAt.quest or 0)then
    local worked,ran=own(function()
     if self.resumePending['Christmas quests']then self.resumePending['Christmas quests']=nil self.resumeTask=nil self.metrics.resumes=(self.metrics.resumes or 0)+1 self.metrics.resumesByTask['Christmas quests']=(self.metrics.resumesByTask['Christmas quests']or 0)+1 end
     local result=questStep() self.nextAt.quest=os.clock()+(result and 1 or 3)
@@ -9420,10 +9612,24 @@ return function(S)
    C.status='Workshop: approaching Frosty to claim task'
    if not move(hitbox,math.min(10,Workshop.CLAIM_RANGE-5))then C.nextAt.workshop=os.clock()+2 return false end
    local before=Workshop.GetTaskIndex(P)
+   local taskInfo=Workshop.GetCurrentTask(P)
+   local reward=taskInfo and taskInfo.Reward
+   local function rewardAmount()
+    if not reward then return nil end
+    if reward.Type=='Currency'then return Currency.GetCurrencyAmount(P,reward.CurrencyType)end
+    if reward.Type=='Item'then return Items.GetAmountOfItem(P,reward.ItemName)end
+    return nil
+   end
+   local rewardBefore=rewardAmount()
    R.ClaimSantasWorkshopTask:FireServer()
    local ok=waitFor(function()return Workshop.GetTaskIndex(P)>before end,5)
    C.nextAt.workshop=os.clock()+(ok and 1 or 3)
-   if ok then C.counts.workshop=(C.counts.workshop or 0)+1 record('confirmed','Claimed Santa workshop task '..before)end
+   if ok then
+    C.counts.workshop=(C.counts.workshop or 0)+1
+    local rewardConfirmed=rewardBefore~=nil and waitFor(function()return (rewardAmount()or 0)>=rewardBefore+(reward.Amount or 1)end,3)or false
+    C.workshopRewardEvidence={task=before,type=reward and reward.Type,item=reward and(reward.ItemName or reward.CurrencyType),before=rewardBefore,after=rewardAmount(),confirmed=rewardConfirmed,at=os.time()}
+    record('confirmed','Claimed Santa workshop task '..before..(rewardConfirmed and'; reward balance increased'or'; reward balance not independently confirmed'))
+   end
    if not ok then C.status='Workshop claim unconfirmed; retrying while open'end
    return ok
   end
@@ -9528,9 +9734,9 @@ return function(S)
    {name='Fisherman',enabled=self.config.fisherman or needsPresent('FishermanPresent')or workshopNeeds('OpenFishCrate'),ready=function()return os.clock()>(self.nextAt.fish or 0)and(self.fishPending~=nil or Fisher.CanReturnFishingRod(P)or(Fisher.IsFishing(P)and Fisher.GetFishCrateAmount(P)>0))end,run=fishing},
    {name='Elves',enabled=self.config.elves or needsPresent('ElfPresent')or workshopNeeds('WakeElf'),ready=elfReady,run=wakeElf},
    {name='Forest animals',enabled=self.config.animals or needsPresent('ReindeerPresent')or needsPresent('MysteryPresent2')or workshopNeeds('PetReindeer'),ready=animalReady,run=petAnimal},
-   {name='Yeti',enabled=self.config.yeti or needsPresent('YetiPresent')or workshopNeeds('SneakPastYeti'),ready=function()return os.clock()>(self.nextAt.yeti or 0)and not Yeti.IsOnCooldown(P)end,run=yetiRoute},
+   {name='Yeti',enabled=self.config.yeti or needsPresent('YetiPresent')or workshopNeeds('SneakPastYeti')or workshopNeeds('LoseYetiAttempt'),ready=function()return os.clock()>(self.nextAt.yeti or 0)and not Yeti.IsOnCooldown(P)end,run=workshopNeeds('LoseYetiAttempt')and yetiSlip or yetiRoute},
    {name='Christmas shop',enabled=self.config.shop or needsPresent('ShopPresent'),ready=shopReady,run=shopStep},
-   {name='Santa workshop',enabled=self.config.workshop or needsPresent('MysteryPresent1'),ready=workshopReady,run=claimWorkshop},
+   {name='Santa workshop',enabled=self.config.workshop or self.config.workshopExecute or needsPresent('MysteryPresent1'),ready=workshopReady,run=claimWorkshop},
    {name='Flying Present',enabled=self.config.repeatableQuests or self.config.flyingPresent or needsPresent('PresentPresent'),ready=flyingReady,run=doFlyingPresent},
    {name='Peppermint',enabled=self.config.repeatableQuests or self.config.peppermint or needsPresent('PeppermintPresent'),ready=peppermintReady,run=doPeppermint},
   }
@@ -9542,6 +9748,20 @@ return function(S)
      return
     end
    end
+  end
+  if specialWorkshopTask then
+   if os.clock()>(self.nextAt.workshopSpecial or 0)then own(workshopSpecialStep,'Workshop objective')end
+   return
+  end
+  if baseWorkshopTask then
+   local current=Workshop.GetCurrentTask(P)
+   if P:GetAttribute('InChristmasMap')==true then
+    self.status='Workshop objective needs the main map; returning to your farm'
+    self:Queue('home')
+    return
+   end
+   self.status='Workshop task '..Workshop.GetTaskIndex(P)..': '..(current and current.Description or self.workshopMode)..' ('..Workshop.GetTaskProgress(P)..' / '..(current and current.Amount or 0)..')'
+   return
   end
   local resumeInfo local oldest
   for _,taskInfo in ipairs(tasks)do
@@ -9657,12 +9877,13 @@ return function(S)
   table.sort(list)return table.concat(list,'\n')
  end
  function C:RegisterUI(add)
-  local function toggle(group,name,key)add('Christmas',group,name,'Toggle',function()return C.config[key]end,function(v)if key=='enabled'then C:SetEnabled(v)else C.config[key]=v==true C:Save()end end)end
+  local function toggle(group,name,key)add('Christmas',group,name,'Toggle',function()return C.config[key]end,function(v)if key=='enabled'then C:SetEnabled(v)else C.config[key]=v==true if key=='workshopExecute'and not v then C:RestoreWorkshopExecution()end C:Save()end end)end
   local function status(group,name,get)add('Christmas',group,name,'Status',get)end
   toggle('01 | Christmas control','Auto Christmas','enabled')
   status('01 | Christmas control','Christmas status',function()return(not S.enabled and 'Main automation paused'or(not C.config.enabled and #C.queue==0 and not C.nativeHold and 'Auto Christmas OFF'or C.status))..'\nCandy Canes: '..balance()..' | Completed tasks: '..C.metrics.actions..(C.resumeTask and('\nResume queued: '..C.resumeTask)or'')end)
   add('Christmas','01 | Christmas control','Go to Christmas map','Button',nil,function()C:Queue('map')end)
-  add('Christmas','01 | Christmas control','Return to main map','Button',nil,function()C.config.enabled=false C:Save()C:Queue('home')end)
+  add('Christmas','01 | Christmas control','Go to Santa workshop','Button',nil,function()C:Queue('workshop')end)
+  add('Christmas','01 | Christmas control','Return to main map','Button',nil,function()C:SetEnabled(false)C:Queue('home')end)
   toggle('02 | Sleigh & quest unlocks','Auto repair Sleigh','unlock')toggle('02 | Sleigh & quest unlocks','Auto Christmas quests','quests')
   toggle('02 | Sleigh & quest unlocks','Auto repeatable Christmas activities','repeatableQuests')
   status('02 | Sleigh & quest unlocks','Repeatable Christmas progress',function()
@@ -9713,6 +9934,7 @@ return function(S)
    return #lines>0 and table.concat(lines,'\n')or'All setup-dependent presents owned'
   end)
    toggle('08 | New Christmas activities','Auto Santa workshop claims','workshop')
+   toggle('08 | New Christmas activities','Auto Santa workshop tasks','workshopExecute')
    toggle('08 | New Christmas activities','Auto Flying Present','flyingPresent')
    toggle('08 | New Christmas activities','Auto Peppermint','peppermint')
    status('08 | New Christmas activities','New activity status',function()return 'Workshop: '..tostring(Workshop.GetClaimedCount(P))..' / '..tostring(Workshop.GetTaskCount())..' | Open: '..tostring(Workshop.IsOpen())..' | Claims: '..tostring(C.counts.workshop or 0)..'\nFlying Present cooldown: '..math.ceil(Flying.GetCooldownTimeLeft(P))..'s | Returned: '..tostring(C.counts.flyingPresent or 0)..'\nPeppermints: '..tostring(select(1,Peppermint.GetPeppermintState(P)))..' | Taps: '..tostring(C.counts.peppermint or 0)end)
@@ -9723,11 +9945,22 @@ return function(S)
    status('08 | New Christmas activities','Workshop objective',function()
     local current=Workshop.GetCurrentTask(P)
     if not current then return 'All 24 Workshop tasks claimed' end
-    local supported={CollectCandyCanes=true,OpenFishCrate=true,WakeElf=true,PetReindeer=true,SneakPastYeti=true}
+    local supported={CollectCandyCanes=true,OpenFishCrate=true,WakeElf=true,PetReindeer=true,SneakPastYeti=true,LoseYetiAttempt=true,ActivePotionEffects=true,UseWeatherGlobe=true}
+    local baseTasks={PurchaseBox=true,OpenLocker=true,CollectFloatingItem=true,LevelUpPlayerUnit=true,SellCrate=true,CompleteObby=true,ClearTowerFloor=true,RollGrade=true,RollTrait=true}
     local passive={Playtime=true,AttendWeather=true}
-    local active=C.config.workshop or needsPresent('MysteryPresent1')
-    local mode=Workshop.IsTaskComplete(P)and(Workshop.IsOpen()and'Ready to claim'or('Completed; opens in '..Workshop.GetSecondsLeft()..'s'))or(supported[current.TaskType]and(active and'Automating objective'or'Enable Auto Santa workshop claims')or passive[current.TaskType]and'Waiting for game event; will claim when complete'or'Requires another game system or manual setup')
-    return 'Task '..Workshop.GetTaskIndex(P)..' / '..Workshop.GetTaskCount()..': '..tostring(current.Description or current.TaskType)..'\nProgress: '..Workshop.GetTaskProgress(P)..' / '..current.Amount..' | '..mode
+    local active=C.config.workshop or C.config.workshopExecute or needsPresent('MysteryPresent1')
+    local executable=baseTasks[current.TaskType]and(not current.Filter or current.TaskType=='OpenLocker'or current.TaskType=='RollGrade'or current.TaskType=='RollTrait'or current.TaskType=='SellCrate')and(not current.Each or current.TaskType=='CompleteObby'or current.TaskType=='PurchaseBox')
+    local setup={RollGrade='Choose a Striker and UR target in Training',RollTrait='Choose a Striker and Sovereign target in Training',ActivePotionEffects='Activate 3 different potion effects',UseWeatherGlobe='Use an owned globe at the weather machine',LoseYetiAttempt='Requires intentional Yeti failures'}
+    local special=current.Filter or current.Each and(current.TaskType=='PurchaseBox'or current.TaskType=='OpenLocker')
+    local mode=Workshop.IsTaskComplete(P)and(Workshop.IsOpen()and'Ready to claim'or('Completed; opens in '..Workshop.GetSecondsLeft()..'s'))or(executable and(C.config.workshopExecute and'Executing through Farm systems'or'Enable Workshop task execution')or supported[current.TaskType]and(active and'Automating objective'or'Enable Workshop task execution')or passive[current.TaskType]and'Waiting for game event; will claim when complete'or setup[current.TaskType]or(special and'Filtered objective requires specific setup')or'Requires a specialized task action')
+    local detail=''
+    if C.workshopMode=='OpenLocker'then detail='\nBuy: '..tostring(S.buyStatus or'Waiting')..' | Place: '..tostring(S.lockerPlaceStatus or'Waiting')..' | Open: '..tostring(E.BlueFarmInstant and E.BlueFarmInstant.status or'Waiting')end
+    return 'Task '..Workshop.GetTaskIndex(P)..' / '..Workshop.GetTaskCount()..': '..tostring(current.Description or current.TaskType)..'\nProgress: '..Workshop.GetTaskProgress(P)..' / '..current.Amount..' | '..mode..detail
+   end)
+   status('08 | New Christmas activities','Workshop reward verification',function()
+    local e=C.workshopRewardEvidence
+    if not e then return 'No Workshop reward claim observed in this session' end
+    return 'Task '..e.task..' | '..tostring(e.item or e.type)..' | '..(e.confirmed and'Reward balance increased'or'Reward not independently confirmed')..' | Before: '..tostring(e.before)..' | After: '..tostring(e.after)
    end)
   status('07 | Presents & diagnostics','Present collection status',function()
    local owned=data().Presents or{}local count=0 local total=0
